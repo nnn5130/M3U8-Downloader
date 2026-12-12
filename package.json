@@ -26,8 +26,8 @@
     "winston": "^3.17.0"
   },
   "devDependencies": {
-    "electron": "^16.0.7",
-    "electron-builder": "^25.1.8"
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.1"
   },
   "scripts": {
     "start": "electron .",
@@ -42,7 +42,7 @@
   "build": {
     "appId": "cn.heisir.m3u8-downloader",
     "artifactName": "${productName}-${os}_${arch}-${version}.${ext}",
-    "electronVersion": "16.0.7",
+    "electronVersion": "45.7.0",
     "copyright": "Copyright © 2022 ${author}",
     "compression": "normal",
     "directories": {
@@ -68,13 +68,15 @@
         {
           "target": "zip",
           "arch": [
-            "x64",
-            "ia32"
+            "x64"
           ]
         }
       ],
       "extraResources": [
-        "node_modules/ffmpeg-static/ffmpeg.exe",
+        {
+          "from": "node_modules/ffmpeg-static/ffmpeg.exe",
+          "to": "node_modules/ffmpeg-static/ffmpeg.exe"
+        },
         "resource/aria2/win32/aria2.conf",
         "resource/aria2/win32/aria2c.exe"
       ],
@@ -113,7 +115,10 @@
         }
       ],
       "extraResources": [
-        "node_modules/ffmpeg-static/ffmpeg",
+        {
+          "from": "node_modules/ffmpeg-static/ffmpeg",
+          "to": "node_modules/ffmpeg-static/ffmpeg"
+        },
         "resource/aria2/darwin/aria2.conf",
         "resource/aria2/darwin/aria2c"
       ],
@@ -137,7 +142,10 @@
     },
     "linux": {
       "extraResources": [
-        "node_modules/ffmpeg-static/ffmpeg",
+        {
+          "from": "node_modules/ffmpeg-static/ffmpeg",
+          "to": "node_modules/ffmpeg-static/ffmpeg"
+        },
         "resource/aria2/linux/aria2.conf",
         "resource/aria2/linux/aria2c"
       ],
