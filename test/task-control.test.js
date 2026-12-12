@@ -236,6 +236,214 @@ async function main() {
     assert.strictEqual(registry.isRunning(3), false);
   });
 
+  test('a disconnect keeps the downloading state and reloads as stopped', () => {
+    const video = {
+      id: 8,
+      status: '网络中断，等待恢复 4/10',
+      state: 'downloading',
+      segment_downloaded: 4,
+      segment_total: 10
+    };
+    assert.strictEqual(taskState.startStopLabel(video), '停止');
+    assert.strictEqual(taskState.isStartStopDisabled(video), false);
+    assert.strictEqual(taskState.reconnectStatus(video), '网络中断，等待恢复 4/10');
+    assert.strictEqual(taskState.reconnectStatus({ isLiving: true, segment_downloaded: 3 }), '网络中断，等待恢复 [3]');
+    assert.strictEqual(taskState.reconnectStatus({ segment_total: 0 }), '网络中断，等待恢复...');
+    const loaded = taskState.normalizeVideoList([video]);
+    assert.strictEqual(loaded.videos[0].state, 'stopped');
+    assert.strictEqual(loaded.videos[0].status, '已停止 4/10');
+    assert.strictEqual(taskState.startStopLabel(loaded.videos[0]), '重新开始');
+  });
+
+  test('connection failures stay recoverable and http 404 still fails', () => {
+    const reset = Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+    const refused = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:9'), { code: 'ECONNREFUSED' });
+    const timedOut = Object.assign(new Error("Timeout awaiting 'socket' for 600000ms"), { name: 'TimeoutError', code: 'ETIMEDOUT' });
+    const missing = Object.assign(new Error('Response code 404 (Not Found)'), {
+      name: 'HTTPError',
+      code: 'ERR_NON_2XX_3XX_RESPONSE',
+      response: { statusCode: 404 }
+    });
+    const unavailable = Object.assign(new Error('Response code 503 (Service Unavailable)'), {
+      name: 'HTTPError',
+      code: 'ERR_NON_2XX_3XX_RESPONSE',
+      response: { statusCode: 503 }
+    });
+    assert.strictEqual(taskState.isTransientNetworkError(reset), true);
+    assert.strictEqual(taskState.isTransientNetworkError(refused), true);
+    assert.strictEqual(taskState.isTransientNetworkError(timedOut), true);
+    assert.strictEqual(taskState.isTransientNetworkError(unavailable), true);
+    assert.strictEqual(taskState.isTransientNetworkError(missing), false);
+    assert.strictEqual(taskState.isTransientNetworkError(null), false);
+    assert.strictEqual(taskState.segmentFailureAction(missing, 0).action, 'retry');
+    assert.strictEqual(taskState.segmentFailureAction(missing, 9).action, 'fail');
+    let used = 0;
+    for (let i = 0; i < 12; i++) {
+      const decision = taskState.segmentFailureAction(reset, used);
+      used = decision.permanentRetries;
+      assert.strictEqual(decision.action, 'reconnect');
+    }
+    assert.strictEqual(used, 0);
+    const offline = { state: 'downloading', segment_downloaded: 2, segment_total: 6, status: '下载中...2/6' };
+    assert.strictEqual(taskState.markReconnect(offline), true);
+    assert.strictEqual(offline.state, 'downloading');
+    assert.strictEqual(offline.status, '网络中断，等待恢复 2/6');
+    offline.state = 'stopped';
+    assert.strictEqual(taskState.markReconnect(offline), false);
+    assert.strictEqual(offline.status, '网络中断，等待恢复 2/6');
+  });
+
+  await testAsync('reconnect wait is shared, stops with the task, and ends after a success', async () => {
+    let sleeps = 0;
+    const gate = taskState.createReconnectGate({
+      baseDelay: 300,
+      maxDelay: 2000,
+      sliceMs: 100,
+      sleep: async () => { sleeps += 1; }
+    });
+    const both = await Promise.all([gate.wait(() => true), gate.wait(() => true)]);
+    assert.deepStrictEqual(both, [true, true]);
+    assert.strictEqual(sleeps, 3);
+
+    let steps = 0;
+    let release = () => {};
+    const stoppedGate = taskState.createReconnectGate({
+      baseDelay: 5000,
+      sliceMs: 1000,
+      sleep: () => new Promise(resolve => {
+        steps += 1;
+        release = resolve;
+      })
+    });
+    let active = true;
+    const stopped = stoppedGate.wait(() => active);
+    active = false;
+    release();
+    assert.strictEqual(await stopped, false);
+    assert.strictEqual(steps, 1);
+
+    steps = 0;
+    const earlyGate = taskState.createReconnectGate({
+      baseDelay: 5000,
+      sliceMs: 1000,
+      sleep: () => new Promise(resolve => {
+        steps += 1;
+        release = resolve;
+      })
+    });
+    const early = earlyGate.wait(() => true);
+    earlyGate.noteSuccess();
+    release();
+    assert.strictEqual(await early, true);
+    assert.strictEqual(steps, 1);
+  });
+
+  await testAsync('real download errors keep finished segments and continue after the link returns', async () => {
+    const download = require('download');
+    const http = require('http');
+    const timeout = { request: 4000, response: 4000, socket: 4000 };
+    function fetchFile(url, filename) {
+      const stream = download(url, dir, { filename: filename, timeout: timeout, retries: 0 });
+      if (stream && typeof stream.on === 'function') stream.on('error', () => {});
+      return stream;
+    }
+    let drop = false;
+    let opened = 0;
+    const payload = Buffer.from('segment-bytes');
+    const server = http.createServer((req, res) => {
+      const name = decodeURIComponent((req.url || '').split('/').pop() || '');
+      if (name === 'missing.ts') {
+        res.statusCode = 404;
+        res.end('missing');
+        return;
+      }
+      if (drop) {
+        opened += 1;
+        req.socket.destroy();
+        return;
+      }
+      res.end(payload);
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const base = 'http://127.0.0.1:' + port + '/';
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'm3u8-net-'));
+    try {
+      let httpError = null;
+      await fetchFile(base + 'missing.ts', 'missing.ts.dl').catch(err => { httpError = err; });
+      assert.ok(httpError, '404 should reject');
+      assert.strictEqual(taskState.isTransientNetworkError(httpError), false, JSON.stringify({
+        name: httpError && httpError.name,
+        code: httpError && httpError.code,
+        message: httpError && httpError.message
+      }));
+
+      drop = true;
+      let resetError = null;
+      await fetchFile(base + 'reset.ts', 'reset.ts.dl').catch(err => { resetError = err; });
+      assert.ok(resetError, 'reset should reject');
+      assert.strictEqual(taskState.isTransientNetworkError(resetError), true, JSON.stringify({
+        name: resetError && resetError.name,
+        code: resetError && resetError.code,
+        message: resetError && resetError.message
+      }));
+      assert.ok(!fs.existsSync(path.join(dir, 'reset.ts')));
+
+      drop = false;
+      const names = ['a.ts', 'b.ts', 'c.ts', 'd.ts'];
+      for (const name of names.slice(0, 2)) {
+        await fetchFile(base + name, name);
+      }
+      const keptBefore = names.slice(0, 2).map(name => fs.readFileSync(path.join(dir, name)).toString());
+      drop = true;
+      const video = { state: 'downloading', segment_downloaded: 2, segment_total: 4, status: '下载中...2/4', success: true };
+      const gate = taskState.createReconnectGate({ baseDelay: 40, maxDelay: 80, sliceMs: 20 });
+      let active = true;
+      let sawReconnect = false;
+      const pending = names.slice(2);
+      while (pending.length) {
+        const name = pending[0];
+        const partial = path.join(dir, name + '.dl');
+        let error = null;
+        await fetchFile(base + name, name + '.dl').catch(err => {
+          error = err;
+          if (fs.existsSync(partial)) fs.unlinkSync(partial);
+        });
+        if (!error && fs.existsSync(partial) && fs.statSync(partial).size > 0) {
+          fs.renameSync(partial, path.join(dir, name));
+          gate.noteSuccess();
+          video.segment_downloaded += 1;
+          video.state = 'downloading';
+          video.status = '下载中...' + video.segment_downloaded + '/' + video.segment_total;
+          pending.shift();
+          continue;
+        }
+        const decision = taskState.segmentFailureAction(error, 0);
+        assert.strictEqual(decision.action, 'reconnect', error && error.message);
+        const proceed = await gate.wait(() => active, () => {
+          taskState.markReconnect(video);
+          sawReconnect = true;
+        });
+        assert.strictEqual(proceed, true);
+        assert.strictEqual(video.state, 'downloading');
+        names.slice(0, 2).forEach((item, index) => {
+          assert.strictEqual(fs.readFileSync(path.join(dir, item)).toString(), keptBefore[index]);
+        });
+        drop = false;
+      }
+      assert.strictEqual(sawReconnect, true);
+      assert.ok(video.status.indexOf('网络中断') < 0, video.status);
+      assert.strictEqual(video.segment_downloaded, 4);
+      names.forEach(name => {
+        assert.strictEqual(fs.statSync(path.join(dir, name)).size, payload.length);
+      });
+      assert.ok(opened >= 1);
+    } finally {
+      server.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   await testAsync('restored tasks are idle and can be started once', async () => {
     const registry = taskState.createRunRegistry();
     registry.initIdle(11);

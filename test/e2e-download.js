@@ -303,6 +303,7 @@ async function main() {
   let delayMs = 0;
   const failNames = new Set();
   const requestLog = [];
+  const fault = { prefix: '', after: Infinity, served: 0, okNames: new Set() };
   let liveSegments = [];
   const liveBytes = sampleTs;
 
@@ -310,6 +311,14 @@ async function main() {
     const url = new URL(req.url, 'http://127.0.0.1');
     const name = decodeURIComponent(url.pathname.split('/').pop() || '');
     requestLog.push({ name, at: Date.now() });
+    if (fault.prefix && name.startsWith(fault.prefix) && name.endsWith('.ts')) {
+      const n = fault.served++;
+      if (n >= fault.after) {
+        req.socket.destroy();
+        return;
+      }
+      fault.okNames.add(name);
+    }
     if (name === 'live.m3u8') {
       const windowed = liveSegments.slice(-4);
       const mediaSequence = Math.max(0, liveSegments.length - windowed.length);
@@ -426,8 +435,11 @@ async function main() {
     const refreshedTask = refreshed.find(video => video.taskName === 'stop-task');
     assert.ok(refreshedTask.state === 'downloading' || refreshedTask.state === 'merging' || refreshedTask.state === 'completed');
     const afterRefresh = await session.cdp.evaluate(readVideos);
-    const refreshButton = buttonFor(afterRefresh, refreshedTask.id);
-    if (refreshedTask.state === 'downloading') assert.strictEqual(refreshButton.value, '停止');
+    const refreshTask = named(afterRefresh.videos, 'stop-task')[0];
+    const refreshButton = buttonFor(afterRefresh, refreshTask.id);
+    if (refreshTask.state === 'downloading') assert.strictEqual(refreshButton.value, '停止');
+    if (refreshTask.state === 'merging') assert.strictEqual(refreshButton.value, '合并中');
+    if (refreshTask.state === 'completed') assert.strictEqual(refreshButton.value, '已完成');
     const doneUi = await waitFor(async () => {
       const ui = await session.cdp.evaluate(readVideos);
       const task = named(ui.videos, 'stop-task')[0];
@@ -632,6 +644,121 @@ async function main() {
     assert.strictEqual(batchRecords.length, 2);
     assert.ok(requestLog.some(item => item.at >= batchAt && item.name === 'batch.m3u8'));
     console.log('batch stop/resume did not duplicate tasks');
+
+    function listTs(dir) {
+      if (!fs.existsSync(dir)) return [];
+      return fs.readdirSync(dir).filter(name => name.endsWith('.ts')).sort().map(name => ({
+        name: name,
+        size: fs.statSync(path.join(dir, name)).size
+      }));
+    }
+    function playlistFor(names) {
+      const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:2', '#EXT-X-PLAYLIST-TYPE:VOD'];
+      names.forEach(name => {
+        files.set(name, sampleTs);
+        lines.push('#EXTINF:1.000,', name);
+      });
+      lines.push('#EXT-X-ENDLIST');
+      return Buffer.from(lines.join('\n') + '\n');
+    }
+    const recoverNames = ['recover-a.ts', 'recover-b.ts', 'recover-c.ts', 'recover-d.ts'];
+    files.set('recover.m3u8', playlistFor(recoverNames));
+    const holdNames = ['hold-a.ts', 'hold-b.ts', 'hold-c.ts', 'hold-d.ts'];
+    files.set('hold.m3u8', playlistFor(holdNames));
+
+    delayMs = 0;
+    fault.prefix = 'recover-';
+    fault.after = 2;
+    fault.served = 0;
+    fault.okNames = new Set();
+    const recoverReply = await session.cdp.evaluate(addTask, { url: base + 'recover.m3u8', taskName: 'recover-task' });
+    assert.strictEqual(recoverReply.code, 0, JSON.stringify(recoverReply));
+    const dropped = await waitFor(async () => {
+      const ui = await session.cdp.evaluate(readVideos);
+      const task = named(ui.videos, 'recover-task')[0];
+      const filesNow = listTs(path.join(saveDir, 'recover-task'));
+      if (task && task.status && task.status.indexOf('网络中断') >= 0 && filesNow.length >= 1) return { ui, filesNow };
+      return null;
+    }, 20000, 'recover waiting');
+    const droppedTask = named(dropped.ui.videos, 'recover-task')[0];
+    assert.strictEqual(named(dropped.ui.videos, 'recover-task').length, 1);
+    assert.strictEqual(droppedTask.state, 'downloading', JSON.stringify(droppedTask));
+    assert.notStrictEqual(droppedTask.state, 'failed');
+    assert.strictEqual(buttonFor(dropped.ui, droppedTask.id).value, '停止');
+    dropped.filesNow.forEach(file => assert.ok(file.size > 0, file.name));
+    const keptOk = new Set(fault.okNames);
+    const recoveredAt = Date.now();
+    fault.after = Infinity;
+    const recoverDone = await waitFor(async () => {
+      const ui = await session.cdp.evaluate(readVideos);
+      const task = named(ui.videos, 'recover-task')[0];
+      if (task && task.state === 'failed') throw new Error('recover marked failed ' + JSON.stringify(task));
+      if (task && task.state === 'completed') return ui;
+      return null;
+    }, 45000, 'recover merge');
+    const recoverTask = named(recoverDone.videos, 'recover-task')[0];
+    assert.strictEqual(named(recoverDone.videos, 'recover-task').length, 1);
+    assert.strictEqual(recoverTask.state, 'completed', JSON.stringify(recoverTask));
+    assert.strictEqual(buttonFor(recoverDone, recoverTask.id).value, '已完成');
+    assert.strictEqual(buttonFor(recoverDone, recoverTask.id).disabled, true);
+    const keptAfter = listTs(path.join(saveDir, 'recover-task'));
+    dropped.filesNow.forEach(file => {
+      const again = keptAfter.find(item => item.name === file.name);
+      assert.ok(again, 'dropped segment disappeared ' + file.name);
+      assert.strictEqual(again.size, file.size);
+    });
+    assert.strictEqual(keptAfter.length, recoverNames.length);
+    assert.ok(fs.existsSync(path.join(saveDir, 'recover-task.mp4')), 'merged mp4 missing after reconnect');
+    const replayed = requestLog.filter(item => item.at >= recoveredAt && keptOk.has(item.name));
+    assert.deepStrictEqual(replayed.map(item => item.name), [], 'finished segments were downloaded again');
+    console.log('disconnect kept segments and merged', { kept: dropped.filesNow.length });
+
+    fault.prefix = 'hold-';
+    fault.after = 0;
+    fault.served = 0;
+    fault.okNames = new Set();
+    const holdReply = await session.cdp.evaluate(addTask, { url: base + 'hold.m3u8', taskName: 'hold-task' });
+    assert.strictEqual(holdReply.code, 0, JSON.stringify(holdReply));
+    const holdUi = await waitFor(async () => {
+      const ui = await session.cdp.evaluate(readVideos);
+      const task = named(ui.videos, 'hold-task')[0];
+      if (task && task.status && task.status.indexOf('网络中断') >= 0 && task.state === 'downloading') return ui;
+      return null;
+    }, 20000, 'hold waiting');
+    const holdTask = named(holdUi.videos, 'hold-task')[0];
+    assert.strictEqual(named(holdUi.videos, 'hold-task').length, 1);
+    assert.strictEqual(buttonFor(holdUi, holdTask.id).value, '停止');
+    await session.cdp.evaluate(clickButton, { id: holdTask.id });
+    const holdStopped = await waitFor(async () => {
+      const ui = await session.cdp.evaluate(readVideos);
+      const task = named(ui.videos, 'hold-task')[0];
+      if (task && task.state === 'stopped') return ui;
+      return null;
+    }, 15000, 'hold stop');
+    const holdStoppedTask = named(holdStopped.videos, 'hold-task')[0];
+    assert.strictEqual(named(holdStopped.videos, 'hold-task').length, 1);
+    assert.ok(holdStoppedTask.status.indexOf('已停止') === 0, holdStoppedTask.status);
+    assert.strictEqual(buttonFor(holdStopped, holdStoppedTask.id).value, '重新开始');
+    await sleep(400);
+    const holdHits = () => requestLog.filter(item => item.name.startsWith('hold-') && item.name.endsWith('.ts')).length;
+    const holdAfterStop = holdHits();
+    await sleep(3000);
+    assert.strictEqual(holdHits(), holdAfterStop, 'download continued after stop');
+    fault.after = Infinity;
+    await session.cdp.evaluate(clickButton, { id: holdStoppedTask.id });
+    const holdDone = await waitFor(async () => {
+      const ui = await session.cdp.evaluate(readVideos);
+      const rows = named(ui.videos, 'hold-task');
+      if (rows.length === 1 && rows[0].state === 'completed') return ui;
+      if (rows.length === 1 && rows[0].state === 'failed') throw new Error('hold restart failed ' + JSON.stringify(rows[0]));
+      return null;
+    }, 45000, 'hold restart');
+    assert.strictEqual(named(holdDone.videos, 'hold-task').length, 1);
+    assert.strictEqual(buttonFor(holdDone, holdStoppedTask.id).value, '已完成');
+    assert.strictEqual(buttonFor(holdDone, holdStoppedTask.id).disabled, true);
+    assert.ok(fs.existsSync(path.join(saveDir, 'hold-task.mp4')), 'restart after disconnect did not merge');
+    fault.prefix = '';
+    console.log('stop during disconnect and restart still merge');
 
     const finalError = fs.existsSync(path.join(userData, 'logs', 'error.log'))
       ? fs.readFileSync(path.join(userData, 'logs', 'error.log'), 'utf8')
