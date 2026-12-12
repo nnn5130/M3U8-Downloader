@@ -1,6 +1,10 @@
-const { ipcRenderer } = require('electron');
-const { shell } = require('electron');
+const { ipcRenderer, shell, webUtils } = require('electron');
 const taskState = require('./lib/task-state');
+
+// Electron 32 移除了 File.path，拖放文件要走 webUtils。
+function nativeFilePath(file) {
+  return webUtils.getPathForFile(file);
+}
 
 const _app = new Vue({
   el: '#app',
@@ -313,7 +317,7 @@ const _app = new Vue({
         e.dataTransfer.files.length == 0) {
         return;
       }
-      let p = e.dataTransfer.files[0].path;
+      let p = nativeFilePath(e.dataTransfer.files[0]);
       this.m3u8_url = `file:///${p}`;
     },
     dropTSFiles: function (e) {
@@ -327,8 +331,9 @@ const _app = new Vue({
       let _filePath = [];
       for (let index = 0; index < e.dataTransfer.files.length; index++) {
         const f = e.dataTransfer.files[index];
-        if (f.path.endsWith('.ts') || f.path.endsWith('.TS')) {
-          _filePath.push(f.path);
+        const filePath = nativeFilePath(f);
+        if (filePath.endsWith('.ts') || filePath.endsWith('.TS')) {
+          _filePath.push(filePath);
         }
       }
       if (_filePath.length) {
@@ -336,8 +341,9 @@ const _app = new Vue({
         this.ts_dir = `选择了 [${_filePath.length}] 个视频`;
 
       } else if (e.dataTransfer.files.length == 1) {
-        this.ts_dir = e.dataTransfer.files[0].path;
-        ipcRenderer.send('open-select-ts-dir', e.dataTransfer.files[0].path);
+        const filePath = nativeFilePath(e.dataTransfer.files[0]);
+        this.ts_dir = filePath;
+        ipcRenderer.send('open-select-ts-dir', filePath);
       }
     },
     clickRefreshComment: function (e) {

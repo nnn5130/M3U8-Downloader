@@ -219,6 +219,7 @@ function createWindow() {
       nodeIntegration: true,
       spellcheck: false,
       contextIsolation: false,
+      sandbox: false,
       webSecurity: !isDev
     },
     icon: path.join(__dirname, 'resource/icon/logo.png'),
@@ -254,7 +255,9 @@ function createPlayerWindow(src) {
       skipTaskbar: false,
       transparent: false, frame: false, resizable: true,
       webPreferences: {
-        nodeIntegration: true
+        nodeIntegration: true,
+        contextIsolation: true,
+        sandbox: false
       },
       icon: path.join(__dirname, 'resource/icon/logo.png'),
       alwaysOnTop: false,
