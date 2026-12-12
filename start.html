@@ -82,7 +82,7 @@
                   <div class="m3u8"></div>
                   <div class="link"><input type="text" :value="o.url" readonly></div>
 
-                  <div class="name"><span>名称：</span><span class="value">{{o.taskName}}</span></div>
+                  <div class="name"><span>名称：</span><span class="value" :title="o.taskName">{{o.taskName}}</span></div>
                   <div class="time"><span>时间：</span><span class="value">{{o.time}}</span></div>
                   <div class="status">
                     <span>状态：</span><span class="value">{{o.status}}</span>
@@ -148,6 +148,27 @@ Referer: http://www.host.com" v-model="headers"></el-input>
                       <el-input type="text" placeholder="[可空] KEY和IV值(HEX格式)" v-model="myKeyIV"></el-input>
                     </el-tooltip>
                   </el-form-item>
+                  <el-form-item label="任务拆分" label-position="right">
+                    <el-checkbox v-model="splitEnabled">拆成多个视频</el-checkbox>
+                    <div class="split-hint block">关闭时仍下载为一个视频。直播录制不拆分。</div>
+                  </el-form-item>
+                  <el-form-item v-if="splitEnabled" label="拆分方式" label-position="right">
+                    <el-radio-group v-model="splitMode">
+                      <el-radio label="count">按分片数量</el-radio>
+                      <el-radio label="duration">按时长</el-radio>
+                    </el-radio-group>
+                  </el-form-item>
+                  <el-form-item v-if="splitEnabled && splitMode==='count'" label="每段分片" label-position="right">
+                    <el-input-number v-model="splitCount" :min="1" :step="1" controls-position="right"></el-input-number>
+                    <span class="split-hint">个分片合成一个视频</span>
+                  </el-form-item>
+                  <el-form-item v-if="splitEnabled && splitMode==='duration'" label="每段时长" label-position="right">
+                    <el-input-number v-model="splitMinutes" :min="1" :step="1" controls-position="right"></el-input-number>
+                    <span class="split-hint">分钟合成一个视频</span>
+                  </el-form-item>
+                  <el-form-item v-if="splitEnabled" label="说明" label-position="right">
+                    <div class="split-hint block">最后一段不足一个周期时，仍单独生成一个视频。文件名会加上“第01段”。</div>
+                  </el-form-item>
                   <el-form-item label="合并完成" label-position="right">
                     <el-checkbox v-model="taskIsDelTs" label="删除TS片段"></el-checkbox>
                   </el-form-item>
@@ -176,6 +197,27 @@ https://host/index3.m3u8" v-model="m3u8_urls"></el-input>
                   <el-input type="textarea" :rows="4" placeholder="[可空] 请输入一行一个Header，例如：
 Origin: http://www.host.com
 Referer: http://www.host.com" v-model="headers"></el-input>
+                </el-form-item>
+                <el-form-item label="任务拆分" label-position="right">
+                  <el-checkbox v-model="splitEnabled">拆成多个视频</el-checkbox>
+                  <div class="split-hint block">关闭时每个地址仍下载为一个视频。直播录制不拆分。</div>
+                </el-form-item>
+                <el-form-item v-if="splitEnabled" label="拆分方式" label-position="right">
+                  <el-radio-group v-model="splitMode">
+                    <el-radio label="count">按分片数量</el-radio>
+                    <el-radio label="duration">按时长</el-radio>
+                  </el-radio-group>
+                </el-form-item>
+                <el-form-item v-if="splitEnabled && splitMode==='count'" label="每段分片" label-position="right">
+                  <el-input-number v-model="splitCount" :min="1" :step="1" controls-position="right"></el-input-number>
+                  <span class="split-hint">个分片合成一个视频</span>
+                </el-form-item>
+                <el-form-item v-if="splitEnabled && splitMode==='duration'" label="每段时长" label-position="right">
+                  <el-input-number v-model="splitMinutes" :min="1" :step="1" controls-position="right"></el-input-number>
+                  <span class="split-hint">分钟合成一个视频</span>
+                </el-form-item>
+                <el-form-item v-if="splitEnabled" label="说明" label-position="right">
+                  <div class="split-hint block">最后一段不足一个周期时，仍单独生成一个视频。文件名会加上“第01段”。</div>
                 </el-form-item>
                 <el-form-item label="合并完成" label-position="right">
                   <el-checkbox v-model="taskIsDelTs" label="删除TS片段"></el-checkbox>

@@ -59,6 +59,65 @@ let aria2Server = null;
 let proxy_agent = null;
 
 let globalConfigSaveVideoDir = '';
+let splitIdCursor = 0;
+
+function allocateSplitBase(count) {
+  const clock = Date.now();
+  const base = Math.max(clock, splitIdCursor);
+  splitIdCursor = base + Math.max(1, Number(count) || 1);
+  return base;
+}
+
+// 只在新建任务时用一次，用来决定要不要拆成多段。失败就交给原来的下载流程重试。
+async function loadPlaylistForSplit(object) {
+  let hlsSrc = object && object.url;
+  if (!hlsSrc) return null;
+  const headers = object.headers || {};
+  let parser = new Parser();
+  if (/^file:\/\/\//.test(hlsSrc)) {
+    try {
+      parser.push(fs.readFileSync(hlsSrc.replace(/^file:\/\/\//, '')));
+      parser.end();
+    } catch (error) {
+      logger.error(error);
+      return null;
+    }
+  } else {
+    let redirects = 0;
+    let loaded = false;
+    for (let index = 0; index < 3 && !loaded; index++) {
+      let response = null;
+      try {
+        response = await got(hlsSrc, {
+          headers: headers,
+          timeout: httpTimeout,
+          retry: 0,
+          agent: proxy_agent,
+          https: { rejectUnauthorized: false }
+        });
+      } catch (error) {
+        logger.error(error);
+      }
+      if (!(response && response.body != null && response.body != '')) continue;
+      parser = new Parser();
+      parser.push(response.body);
+      parser.end();
+      const manifest = parser.manifest || {};
+      if ((!manifest.segments || !manifest.segments.length)
+        && manifest.playlists && manifest.playlists.length >= 1
+        && redirects < 5) {
+        redirects += 1;
+        hlsSrc = url.resolve(hlsSrc, manifest.playlists[0].uri);
+        index = -1;
+        continue;
+      }
+      loaded = true;
+    }
+  }
+  const manifest = parser.manifest || {};
+  if (!manifest.endList || !manifest.segments || !manifest.segments.length) return null;
+  return { url: hlsSrc, segments: manifest.segments };
+}
 
 const httpTimeout = { socket: 600000, request: 600000, response: 600000 };
 
@@ -584,13 +643,16 @@ ipcMain.on('task-add', async function (event, object) {
     if (parser.manifest.endList) {
       let duration = 0;
       parser.manifest.segments.forEach(segment => {
-        duration += segment.duration;
+        duration += Number(segment.duration) || 0;
       });
-      info = `点播资源解析成功，有 ${count_seg} 个片段，时长：${formatTime(duration)}，即将开始缓存...`;
+      const plan = taskState.describeSplit(parser.manifest.segments, object.split);
+      info = taskState.splitStatusText(count_seg, formatTime(duration), plan);
       startDownload(object);
     }
     else {
-      info = `直播资源解析成功，即将开始缓存...`;
+      info = taskState.normalizeSplitRequest(object.split)
+        ? `直播资源解析成功，直播录制不支持拆分，即将开始缓存...`
+        : `直播资源解析成功，即将开始缓存...`;
       startDownloadLive(object);
     }
   }
@@ -626,7 +688,8 @@ ipcMain.on('task-add-muti', async function (event, object) {
         myKeyIV: '',
         taskName: '',
         taskIsDelTs: object.taskIsDelTs,
-        url_prefix: ''
+        url_prefix: '',
+        split: object.split
       };
       if (/-{4}/.test(urls)) {
         let __ = urls.split('----');
@@ -665,7 +728,9 @@ ipcMain.on('task-add-muti', async function (event, object) {
       }
     }
   })
-  info = `批量添加成功，正在下载...`;
+  info = taskState.normalizeSplitRequest(object.split)
+    ? `批量添加成功，将按拆分设置分别下载...`
+    : `批量添加成功，正在下载...`;
   event.sender.send('task-add-reply', { code: 0, message: info });
 });
 
@@ -877,7 +942,7 @@ class QueueObject {
                   key_ = Buffer.from(fs.readFileSync(aes_path, { encoding: 'utf8' }), 'hex');
                 }
                 iv_ = segment.key.iv != null ? Buffer.from(segment.key.iv.buffer)
-                  : Buffer.from(that.idx.toString(16).padStart(32, '0'), 'hex');
+                  : Buffer.from(taskState.segmentIvIndex(that).toString(16).padStart(32, '0'), 'hex');
               }
               else {
 
@@ -886,7 +951,7 @@ class QueueObject {
                   iv_ = Buffer.from(this.myKeyIV.substr(this.myKeyIV.length - 32, 32), 'hex');
                 }
                 else {
-                  iv_ = Buffer.from(that.idx.toString(16).padStart(32, '0'), 'hex')
+                  iv_ = Buffer.from(taskState.segmentIvIndex(that).toString(16).padStart(32, '0'), 'hex')
                 }
               }
               logger.debug(`key:${key_.toString('hex')} | iv:${iv_.toString('hex')}`)
@@ -939,7 +1004,24 @@ function queue_callback(that, callback) {
 }
 
 async function startDownload(object, iidx) {
-  let id = object && object.id ? object.id : (iidx != null ? (new Date().getTime() + iidx) : new Date().getTime());
+  if (taskState.shouldExpandSplit(object)) {
+    try {
+      const loaded = await loadPlaylistForSplit(object);
+      if (loaded) {
+        const built = taskState.buildSplitJobs(Object.assign({}, object, { url: loaded.url }), loaded.segments, allocateSplitBase);
+        if (built.plan.applied && built.jobs.length > 1) {
+          logger.info(`split ${object.taskName || ''} into ${built.jobs.length} parts`);
+          for (let partIndex = built.jobs.length - 1; partIndex >= 0; partIndex--) {
+            startDownload(built.jobs[partIndex], partIndex);
+          }
+          return;
+        }
+      }
+    } catch (error) {
+      logger.error(error);
+    }
+  }
+  let id = object && object.id != null ? object.id : (iidx != null ? (new Date().getTime() + iidx) : new Date().getTime());
   const run = registry.begin(id);
   let video = null;
   const failDownload = (status) => {
@@ -990,6 +1072,7 @@ async function startDownload(object, iidx) {
         success: true,
         videopath: ''
       };
+      if (object.splitPart) video.splitPart = Object.assign({}, object.splitPart);
       configVideos.unshift(video);
     } else {
       dir = video.dir || dir;
@@ -1003,6 +1086,7 @@ async function startDownload(object, iidx) {
       if (url_prefix) video.url_prefix = url_prefix;
       if (myKeyIV) video.myKeyIV = myKeyIV;
       if (typeof taskIsDelTs === 'boolean') video.taskIsDelTs = taskIsDelTs;
+      if (!video.splitPart && object.splitPart) video.splitPart = Object.assign({}, object.splitPart);
       taskName = video.taskName || taskName;
       headers = video.headers || headers;
       url_prefix = video.url_prefix || url_prefix;
@@ -1079,6 +1163,13 @@ async function startDownload(object, iidx) {
     if (!run.isActive()) return;
 
     let segments = (parser.manifest && parser.manifest.segments) || [];
+    let rangeStart = 0;
+    const splitPart = video.splitPart || null;
+    if (splitPart) {
+      const bounds = taskState.partBounds(segments.length, splitPart);
+      rangeStart = bounds.start;
+      segments = segments.slice(bounds.start, bounds.end);
+    }
     let count_seg = segments.length;
     if (!count_seg) {
       failDownload('下载失败，请检查链接有效性');
@@ -1244,6 +1335,7 @@ async function startDownload(object, iidx) {
         qo.headers = headers;
         qo.myKeyIV = myKeyIV;
         qo.segment = segments[iSeg];
+        if (splitPart) qo.sequence = rangeStart + iSeg;
         qo.isActive = () => run.isActive();
         qo.fail = failDownload;
         qo.waitReconnect = waitReconnect;

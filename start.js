@@ -22,6 +22,10 @@ const _app = new Vue({
       myLocalKeyIV: '',
       taskName: '',
       taskIsDelTs: true,
+      splitEnabled: false,
+      splitMode: 'count',
+      splitCount: 100,
+      splitMinutes: 60,
       allVideos: [],
       tabPane: '',
       tsMergeType: 'speed',
@@ -148,8 +152,25 @@ const _app = new Vue({
       this.m3u8_url = '';
       this.m3u8UrlChange();
     },
+    splitPayload: function () {
+      return {
+        enabled: this.splitEnabled === true,
+        mode: this.splitMode === 'duration' ? 'duration' : 'count',
+        count: this.splitCount,
+        minutes: this.splitMinutes
+      };
+    },
+    splitInputReady: function () {
+      if (!this.splitEnabled) return true;
+      if (this.splitMode === 'duration') return Number(this.splitMinutes) > 0;
+      return Math.floor(Number(this.splitCount)) > 0;
+    },
     clickNewTaskOK: function (e) {
       if (this.m3u8_url != '') {
+        if (!this.splitInputReady()) {
+          this.$message({ title: '提示', type: 'error', message: "请填写大于 0 的拆分数量或时长", offset: 100, duration: 1500 });
+          return;
+        }
         let m3u8_url = this.m3u8_url;
         if (this.playlistUri != '') {
           const uri = this.playlistUri;
@@ -162,7 +183,8 @@ const _app = new Vue({
           myKeyIV: this.myKeyIV,
           taskName: this.taskName,
           taskIsDelTs: this.taskIsDelTs,
-          url_prefix: this.m3u8_url_prefix
+          url_prefix: this.m3u8_url_prefix,
+          split: this.splitPayload()
         });
 
         this.addTaskMessage = "正在检查链接..."
@@ -182,12 +204,17 @@ const _app = new Vue({
         return;
       }
       if (this.m3u8_urls != '') {
+        if (!this.splitInputReady()) {
+          this.$message({ title: '提示', type: 'error', message: "请填写大于 0 的拆分数量或时长", offset: 100, duration: 1500 });
+          return;
+        }
         ipcRenderer.send('task-add-muti', {
           m3u8_urls: this.m3u8_urls,
           headers: this.headers,
           taskIsDelTs: this.taskIsDelTs,
           myKeyIV: '',
-          taskName: ''
+          taskName: '',
+          split: this.splitPayload()
         });
         this.dlg_newtask_visible = false;
         this.taskName = '';
