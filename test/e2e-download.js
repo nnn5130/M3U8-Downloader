@@ -135,7 +135,8 @@ function addTask(arg) {
       myKeyIV: '',
       taskName: arg.taskName,
       taskIsDelTs: false,
-      url_prefix: ''
+      url_prefix: '',
+      split: arg.split || { enabled: false }
     });
   });
 }
@@ -147,9 +148,38 @@ function addBatch(arg) {
     headers: '',
     taskIsDelTs: false,
     myKeyIV: '',
-    taskName: ''
+    taskName: '',
+    split: arg.split || { enabled: false }
   });
   return true;
+}
+
+function inspectSplitForm() {
+  const app = document.querySelector('#app') && document.querySelector('#app').__vue__;
+  if (!app) return null;
+  app.splitEnabled = true;
+  app.splitMode = 'count';
+  app.dlg_newtask_visible = true;
+  return new Promise(resolve => {
+    app.$nextTick(() => {
+      const countText = document.body.innerText;
+      app.splitMode = 'duration';
+      app.$nextTick(() => {
+        const durationText = document.body.innerText;
+        const result = {
+          countVisible: countText.indexOf('按分片数量') >= 0 && countText.indexOf('每段分片') >= 0 && countText.indexOf('个分片合成一个视频') >= 0,
+          durationVisible: durationText.indexOf('按时长') >= 0 && durationText.indexOf('每段时长') >= 0 && durationText.indexOf('分钟合成一个视频') >= 0,
+          tail: durationText.indexOf('最后一段不足一个周期') >= 0,
+          live: durationText.indexOf('直播录制不拆分') >= 0,
+          defaults: app.splitCount === 100 && app.splitMinutes === 60
+        };
+        app.dlg_newtask_visible = false;
+        app.splitEnabled = false;
+        app.splitMode = 'count';
+        resolve(result);
+      });
+    });
+  });
 }
 
 function clickButton(arg) {
@@ -304,6 +334,9 @@ async function main() {
   const failNames = new Set();
   const requestLog = [];
   const fault = { prefix: '', after: Infinity, served: 0, okNames: new Set() };
+  const dropNames = new Set();
+  const slowNames = new Set();
+  let slowMs = 0;
   let liveSegments = [];
   const liveBytes = sampleTs;
 
@@ -311,6 +344,10 @@ async function main() {
     const url = new URL(req.url, 'http://127.0.0.1');
     const name = decodeURIComponent(url.pathname.split('/').pop() || '');
     requestLog.push({ name, at: Date.now() });
+    if (dropNames.has(name)) {
+      req.socket.destroy();
+      return;
+    }
     if (fault.prefix && name.startsWith(fault.prefix) && name.endsWith('.ts')) {
       const n = fault.served++;
       if (n >= fault.after) {
@@ -332,7 +369,7 @@ async function main() {
       res.end(body);
       return;
     }
-    const delay = name.endsWith('.m3u8') ? 0 : delayMs;
+    const delay = name.endsWith('.m3u8') ? 0 : (slowNames.has(name) ? slowMs : delayMs);
     setTimeout(() => {
       if (failNames.has(name) || (name.endsWith('.ts') && !files.has(name) && name.indexOf('live-') !== 0)) {
         res.statusCode = 404;
@@ -390,6 +427,15 @@ async function main() {
     assert.ok(earlyLog.indexOf('HLSDownload/package.json') < 0, earlyLog);
     assert.ok(earlyLog.indexOf('unhandledRejection') < 0, earlyLog);
     console.log('update check stayed quiet');
+    const splitForm = await session.cdp.evaluate(inspectSplitForm);
+    assert.deepStrictEqual(splitForm, {
+      countVisible: true,
+      durationVisible: true,
+      tail: true,
+      live: true,
+      defaults: true
+    });
+    console.log('split form shows both rules');
 
     delayMs = 1000;
     const stopReply = await session.cdp.evaluate(addTask, { url: base + 'index.m3u8', taskName: 'stop-task' });
@@ -759,6 +805,273 @@ async function main() {
     assert.ok(fs.existsSync(path.join(saveDir, 'hold-task.mp4')), 'restart after disconnect did not merge');
     fault.prefix = '';
     console.log('stop during disconnect and restart still merge');
+
+    function assertPlayable(file) {
+      assert.ok(fs.existsSync(file), 'missing ' + file);
+      assert.ok(fs.statSync(file).size > 500, file);
+      execFileSync(process.env.M3U8_FFMPEG || 'ffmpeg', ['-v', 'error', '-i', file, '-f', 'null', '-'], { stdio: 'pipe' });
+    }
+    function assertPartBytes(dir, sourceNames) {
+      const names = fs.readdirSync(dir).filter(name => name.endsWith('.ts') && !name.endsWith('.dl')).sort();
+      const expected = sourceNames.map((_, index) => String(index + 1).padStart(6, '0') + '.ts');
+      assert.deepStrictEqual(names, expected, dir + ' has ' + names.join(','));
+      sourceNames.forEach((source, index) => {
+        const got = fs.readFileSync(path.join(dir, names[index]));
+        assert.ok(got.equals(files.get(source)), source + ' was not stored in ' + dir);
+      });
+    }
+    function putPlaylist(fileName, entries) {
+      const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:10', '#EXT-X-PLAYLIST-TYPE:VOD'];
+      entries.forEach(entry => {
+        files.set(entry.name, entry.bytes);
+        lines.push('#EXTINF:' + entry.duration + ',', entry.name);
+      });
+      lines.push('#EXT-X-ENDLIST');
+      files.set(fileName, Buffer.from(lines.join('\n') + '\n'));
+    }
+    async function waitNamedState(taskName, state, timeout, label) {
+      return waitFor(async () => {
+        const ui = await session.cdp.evaluate(readVideos);
+        const rows = named(ui.videos, taskName);
+        if (rows.some(row => row.state === 'failed')) throw new Error(label + ' failed ' + JSON.stringify(rows));
+        if (rows.length === 1 && rows[0].state === state) return ui;
+        return null;
+      }, timeout, label);
+    }
+    async function waitAllCompleted(taskNames, timeout, label) {
+      return waitFor(async () => {
+        const ui = await session.cdp.evaluate(readVideos);
+        const rows = taskNames.map(taskName => named(ui.videos, taskName)[0]);
+        if (rows.some(row => row && row.state === 'failed')) throw new Error(label + ' failed ' + JSON.stringify(rows));
+        if (rows.every(row => row && row.state === 'completed')) return ui;
+        return null;
+      }, timeout, label);
+    }
+
+    assert.ok(playlistNames.length >= 8, 'need 8 timed segments, got ' + playlistNames.length);
+    const timedEntries = playlistNames.slice(0, 8).map((name, index) => ({
+      name: 'timed-' + index + '.ts',
+      duration: 10,
+      bytes: files.get(name)
+    }));
+    putPlaylist('timed.m3u8', timedEntries);
+    const resumeEntries = playlistNames.slice(0, 6).map((name, index) => ({
+      name: 'resume-' + index + '.ts',
+      duration: 10,
+      bytes: files.get(name)
+    }));
+    putPlaylist('resume.m3u8', resumeEntries);
+    const netEntries = playlistNames.slice(0, 6).map((name, index) => ({
+      name: 'net-' + index + '.ts',
+      duration: 10,
+      bytes: files.get(name)
+    }));
+    putPlaylist('net.m3u8', netEntries);
+
+    delayMs = 0;
+    slowMs = 0;
+    slowNames.clear();
+    dropNames.clear();
+    const oneReply = await session.cdp.evaluate(addTask, { url: base + 'timed.m3u8', taskName: 'timed-one' });
+    assert.strictEqual(oneReply.code, 0, JSON.stringify(oneReply));
+    assert.ok(oneReply.message.indexOf('拆成') < 0, oneReply.message);
+    assert.ok(oneReply.message.indexOf('即将开始缓存') >= 0, oneReply.message);
+    const oneDone = await waitNamedState('timed-one', 'completed', 60000, 'timed-one');
+    const oneTask = named(oneDone.videos, 'timed-one')[0];
+    assert.strictEqual(named(oneDone.videos, 'timed-one').length, 1);
+    assert.strictEqual(oneTask.segment_total, 8);
+    assert.strictEqual(buttonFor(oneDone, oneTask.id).value, '已完成');
+    assertPlayable(path.join(saveDir, 'timed-one.mp4'));
+    assertPartBytes(path.join(saveDir, 'timed-one'), timedEntries.map(entry => entry.name));
+    assert.ok(!fs.existsSync(path.join(saveDir, 'timed-one_第01段.mp4')));
+    console.log('split off still writes one video');
+
+    const countReply = await session.cdp.evaluate(addTask, {
+      url: base + 'timed.m3u8',
+      taskName: 'timed-count',
+      split: { enabled: true, mode: 'count', count: 3 }
+    });
+    assert.strictEqual(countReply.code, 0, JSON.stringify(countReply));
+    assert.ok(countReply.message.indexOf('已按每 3 个分片拆成 3 个视频') >= 0, countReply.message);
+    const countNames = ['timed-count_第01段', 'timed-count_第02段', 'timed-count_第03段'];
+    const countDone = await waitAllCompleted(countNames, 60000, 'timed-count');
+    assert.strictEqual(named(countDone.videos, 'timed-count').length, 0);
+    countNames.forEach((taskName, index) => {
+      const row = named(countDone.videos, taskName);
+      assert.strictEqual(row.length, 1, taskName);
+      assert.strictEqual(row[0].segment_total, index === 2 ? 2 : 3, taskName);
+      assert.strictEqual(buttonFor(countDone, row[0].id).value, '已完成');
+      assert.strictEqual(buttonFor(countDone, row[0].id).disabled, true);
+      assertPlayable(path.join(saveDir, taskName + '.mp4'));
+    });
+    assertPartBytes(path.join(saveDir, countNames[0]), ['timed-0.ts', 'timed-1.ts', 'timed-2.ts']);
+    assertPartBytes(path.join(saveDir, countNames[1]), ['timed-3.ts', 'timed-4.ts', 'timed-5.ts']);
+    assertPartBytes(path.join(saveDir, countNames[2]), ['timed-6.ts', 'timed-7.ts']);
+    const countSaved = JSON.parse(fs.readFileSync(path.join(userData, 'config_videos.json'), 'utf8'));
+    const countTail = countSaved.find(video => video.taskName === countNames[2]);
+    assert.deepStrictEqual([countTail.splitPart.start, countTail.splitPart.end, countTail.splitPart.mode], [6, 8, 'count']);
+    console.log('count split assigned segments and merged each part');
+
+    const durationReply = await session.cdp.evaluate(addTask, {
+      url: base + 'timed.m3u8',
+      taskName: 'timed-duration',
+      split: { enabled: true, mode: 'duration', minutes: 1 }
+    });
+    assert.strictEqual(durationReply.code, 0, JSON.stringify(durationReply));
+    assert.ok(durationReply.message.indexOf('已按每 1 分钟拆成 2 个视频') >= 0, durationReply.message);
+    const durationNames = ['timed-duration_第01段', 'timed-duration_第02段'];
+    const durationDone = await waitAllCompleted(durationNames, 60000, 'timed-duration');
+    assert.strictEqual(named(durationDone.videos, durationNames[0])[0].segment_total, 6);
+    assert.strictEqual(named(durationDone.videos, durationNames[1])[0].segment_total, 2);
+    assertPartBytes(path.join(saveDir, durationNames[0]), ['timed-0.ts', 'timed-1.ts', 'timed-2.ts', 'timed-3.ts', 'timed-4.ts', 'timed-5.ts']);
+    assertPartBytes(path.join(saveDir, durationNames[1]), ['timed-6.ts', 'timed-7.ts']);
+    durationNames.forEach(taskName => assertPlayable(path.join(saveDir, taskName + '.mp4')));
+    const durationSaved = JSON.parse(fs.readFileSync(path.join(userData, 'config_videos.json'), 'utf8'))
+      .find(video => video.taskName === durationNames[1]);
+    assert.deepStrictEqual([durationSaved.splitPart.start, durationSaved.splitPart.end, durationSaved.splitPart.mode, durationSaved.splitPart.value], [6, 8, 'duration', 1]);
+    console.log('duration split kept the short last part');
+
+    await session.cdp.evaluate(addBatch, {
+      urls: base + 'timed.m3u8----batch-split',
+      split: { enabled: true, mode: 'count', count: 4 }
+    });
+    const batchSplitNames = ['batch-split_第01段', 'batch-split_第02段'];
+    const batchSplitDone = await waitAllCompleted(batchSplitNames, 60000, 'batch-split');
+    assert.strictEqual(named(batchSplitDone.videos, 'batch-split').length, 0);
+    assertPartBytes(path.join(saveDir, batchSplitNames[0]), ['timed-0.ts', 'timed-1.ts', 'timed-2.ts', 'timed-3.ts']);
+    assertPartBytes(path.join(saveDir, batchSplitNames[1]), ['timed-4.ts', 'timed-5.ts', 'timed-6.ts', 'timed-7.ts']);
+    batchSplitNames.forEach(taskName => assertPlayable(path.join(saveDir, taskName + '.mp4')));
+    console.log('batch download splits each address');
+
+    ['resume-1.ts', 'resume-2.ts', 'resume-4.ts', 'resume-5.ts'].forEach(name => slowNames.add(name));
+    slowMs = 5000;
+    const resumeReply = await session.cdp.evaluate(addTask, {
+      url: base + 'resume.m3u8',
+      taskName: 'resume-split',
+      split: { enabled: true, mode: 'count', count: 3 }
+    });
+    assert.strictEqual(resumeReply.code, 0, JSON.stringify(resumeReply));
+    const resumePart = 'resume-split_第01段';
+    const resumeSibling = 'resume-split_第02段';
+    await waitFor(async () => {
+      const ui = await session.cdp.evaluate(readVideos);
+      const task = named(ui.videos, resumePart)[0];
+      const ts = listTs(path.join(saveDir, resumePart));
+      if (task && task.state === 'downloading' && ts.some(file => file.name === '000001.ts' && file.size > 0)) return ui;
+      return null;
+    }, 20000, 'resume part has first segment');
+    const resumeUi = await session.cdp.evaluate(readVideos);
+    const resumeTask = named(resumeUi.videos, resumePart)[0];
+    assert.strictEqual(buttonFor(resumeUi, resumeTask.id).value, '停止');
+    await session.cdp.evaluate(clickButton, { id: resumeTask.id });
+    const resumeStopped = await waitNamedState(resumePart, 'stopped', 15000, 'resume part stop');
+    assert.strictEqual(buttonFor(resumeStopped, resumeTask.id).value, '重新开始');
+    await sleep(6000);
+    const keptResume = listTs(path.join(saveDir, resumePart)).filter(file => file.size > 0);
+    assert.ok(keptResume.some(file => file.name === '000001.ts'), 'first segment missing after stop');
+    const keptResumeSources = keptResume.map(file => 'resume-' + (Number(file.name.replace('.ts', '')) - 1) + '.ts');
+    const siblingBeforeReload = named((await session.cdp.evaluate(readVideos)).videos, resumeSibling)[0];
+    await stopApp(session);
+    session = null;
+    const splitDebugPort = await freePort();
+    session = await launchApp(userData, splitDebugPort);
+    const restoredSplit = await waitFor(async () => {
+      const ui = await session.cdp.evaluate(readVideos);
+      if (named(ui.videos, resumePart).length === 1) return ui;
+      return null;
+    }, 15000, 'restored split part');
+    const restoredPart = named(restoredSplit.videos, resumePart)[0];
+    assert.strictEqual(restoredPart.state, 'stopped', JSON.stringify(restoredPart));
+    assert.strictEqual(buttonFor(restoredSplit, restoredPart.id).value, '重新开始');
+    const restoredSaved = JSON.parse(fs.readFileSync(path.join(userData, 'config_videos.json'), 'utf8'))
+      .find(video => video.taskName === resumePart);
+    assert.deepStrictEqual([restoredSaved.splitPart.start, restoredSaved.splitPart.end], [0, 3]);
+    slowNames.clear();
+    slowMs = 0;
+    delayMs = 0;
+    const resumeRestartAt = Date.now();
+    await session.cdp.evaluate(clickButton, { id: restoredPart.id });
+    if (siblingBeforeReload && siblingBeforeReload.state !== 'completed') {
+      const siblingRow = named((await session.cdp.evaluate(readVideos)).videos, resumeSibling)[0];
+      if (siblingRow && siblingRow.state === 'stopped') {
+        await session.cdp.evaluate(clickButton, { id: siblingRow.id });
+      }
+    }
+    const resumeDone = await waitAllCompleted([resumePart, resumeSibling], 60000, 'resume split');
+    assert.strictEqual(named(resumeDone.videos, resumePart).length, 1);
+    assert.strictEqual(named(resumeDone.videos, resumeSibling).length, 1);
+    const replayedResume = requestLog.filter(item => item.at >= resumeRestartAt && keptResumeSources.indexOf(item.name) >= 0);
+    assert.deepStrictEqual(replayedResume.map(item => item.name), [], 'saved split segments were downloaded again');
+    assertPartBytes(path.join(saveDir, resumePart), ['resume-0.ts', 'resume-1.ts', 'resume-2.ts']);
+    assertPartBytes(path.join(saveDir, resumeSibling), ['resume-3.ts', 'resume-4.ts', 'resume-5.ts']);
+    assertPlayable(path.join(saveDir, resumePart + '.mp4'));
+    assertPlayable(path.join(saveDir, resumeSibling + '.mp4'));
+    console.log('split part resumed after stop and relaunch', { kept: keptResumeSources });
+
+    dropNames.add('net-2.ts');
+    const netReply = await session.cdp.evaluate(addTask, {
+      url: base + 'net.m3u8',
+      taskName: 'net-split',
+      split: { enabled: true, mode: 'count', count: 3 }
+    });
+    assert.strictEqual(netReply.code, 0, JSON.stringify(netReply));
+    const netPart = 'net-split_第01段';
+    const netSibling = 'net-split_第02段';
+    const netDropped = await waitFor(async () => {
+      const ui = await session.cdp.evaluate(readVideos);
+      const task = named(ui.videos, netPart)[0];
+      const sibling = named(ui.videos, netSibling)[0];
+      const ts = listTs(path.join(saveDir, netPart));
+      if (task && task.status && task.status.indexOf('网络中断') >= 0 && task.state === 'downloading'
+        && ts.some(file => file.name === '000001.ts') && sibling && sibling.state === 'completed') {
+        return { ui, ts };
+      }
+      return null;
+    }, 30000, 'split part reconnects while sibling finishes');
+    const netTask = named(netDropped.ui.videos, netPart)[0];
+    assert.strictEqual(buttonFor(netDropped.ui, netTask.id).value, '停止');
+    assert.notStrictEqual(netTask.state, 'failed');
+    await session.cdp.evaluate(clickButton, { id: netTask.id });
+    const netStopped = await waitNamedState(netPart, 'stopped', 15000, 'stop split part during disconnect');
+    assert.strictEqual(buttonFor(netStopped, netTask.id).value, '重新开始');
+    await sleep(500);
+    const netHits = () => requestLog.filter(item => item.name.indexOf('net-') === 0).length;
+    const netAfterStop = netHits();
+    await sleep(2500);
+    assert.strictEqual(netHits(), netAfterStop, 'split part kept downloading after stop');
+    const keptNet = ['net-0.ts', 'net-1.ts'];
+    dropNames.delete('net-2.ts');
+    const netRestartAt = Date.now();
+    await session.cdp.evaluate(clickButton, { id: netTask.id });
+    const netDone = await waitNamedState(netPart, 'completed', 45000, 'split part recover');
+    assert.strictEqual(named(netDone.videos, netSibling)[0].state, 'completed');
+    assert.strictEqual(buttonFor(netDone, netTask.id).value, '已完成');
+    const replayedNet = requestLog.filter(item => item.at >= netRestartAt && keptNet.indexOf(item.name) >= 0);
+    assert.deepStrictEqual(replayedNet.map(item => item.name), [], 'segments saved before the drop were downloaded again');
+    assertPartBytes(path.join(saveDir, netPart), ['net-0.ts', 'net-1.ts', 'net-2.ts']);
+    assertPartBytes(path.join(saveDir, netSibling), ['net-3.ts', 'net-4.ts', 'net-5.ts']);
+    assertPlayable(path.join(saveDir, netPart + '.mp4'));
+    assertPlayable(path.join(saveDir, netSibling + '.mp4'));
+    console.log('split part recovered after disconnect');
+
+    const liveSplitReply = await session.cdp.evaluate(addTask, {
+      url: base + 'live.m3u8',
+      taskName: 'live-nosplit',
+      split: { enabled: true, mode: 'duration', minutes: 1 }
+    });
+    assert.strictEqual(liveSplitReply.code, 0, JSON.stringify(liveSplitReply));
+    assert.ok(liveSplitReply.message.indexOf('不支持拆分') >= 0, liveSplitReply.message);
+    const liveSplitUi = await waitFor(async () => {
+      const ui = await session.cdp.evaluate(readVideos);
+      const rows = named(ui.videos, 'live-nosplit');
+      if (rows.length === 1 && rows[0].status && rows[0].status.indexOf('直播中') === 0) return ui;
+      return null;
+    }, 15000, 'live ignores split');
+    assert.strictEqual(named(liveSplitUi.videos, 'live-nosplit').length, 1);
+    assert.strictEqual(named(liveSplitUi.videos, 'live-nosplit_第01段').length, 0);
+    await session.cdp.evaluate(clickButton, { id: named(liveSplitUi.videos, 'live-nosplit')[0].id });
+    await waitNamedState('live-nosplit', 'stopped', 15000, 'live split ignored stop');
+    console.log('live recording stayed one task when split was enabled');
 
     const finalError = fs.existsSync(path.join(userData, 'logs', 'error.log'))
       ? fs.readFileSync(path.join(userData, 'logs', 'error.log'), 'utf8')

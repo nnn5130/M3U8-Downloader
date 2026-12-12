@@ -444,6 +444,117 @@ async function main() {
     }
   });
 
+  test('split by segment count keeps a short last part and leaves a single video alone', () => {
+    const segments = Array.from({ length: 8 }, (_, index) => ({ duration: 10, uri: 's' + index + '.ts' }));
+    const byCount = taskState.describeSplit(segments, { enabled: true, mode: 'count', count: 3 });
+    assert.strictEqual(byCount.applied, true);
+    assert.deepStrictEqual(byCount.parts.map(part => [part.start, part.end]), [[0, 3], [3, 6], [6, 8]]);
+    const exact = taskState.describeSplit(segments.slice(0, 6), { enabled: true, mode: 'count', count: 3 });
+    assert.strictEqual(exact.applied, true);
+    assert.strictEqual(exact.parts.length, 2);
+    const tooBig = taskState.describeSplit(segments, { enabled: true, mode: 'count', count: 8 });
+    assert.strictEqual(tooBig.applied, false);
+    assert.strictEqual(tooBig.reason, '不足一个分片周期，仍输出一个视频');
+    assert.strictEqual(taskState.describeSplit(segments, { enabled: false, mode: 'count', count: 3 }).applied, false);
+    assert.strictEqual(taskState.describeSplit(segments, { enabled: false, mode: 'count', count: 3 }).reason, '');
+    assert.strictEqual(taskState.normalizeSplitRequest({ enabled: true, mode: 'count', count: 0 }), null);
+    assert.strictEqual(taskState.shouldExpandSplit({ split: { enabled: true, mode: 'count', count: 3 } }), true);
+    assert.strictEqual(taskState.shouldExpandSplit({ id: 5, split: { enabled: true, mode: 'count', count: 3 } }), false);
+    assert.strictEqual(taskState.shouldExpandSplit({ splitPart: { start: 0, end: 1 }, split: { enabled: true, mode: 'count', count: 3 } }), false);
+  });
+
+  test('split by duration closes a part when the target is reached and keeps the short tail', () => {
+    const segments = [10, 10, 10, 10, 10, 10, 10, 10].map(duration => ({ duration: duration }));
+    const plan = taskState.describeSplit(segments, { enabled: true, mode: 'duration', minutes: 1 });
+    assert.strictEqual(plan.applied, true);
+    assert.strictEqual(plan.value, 1);
+    assert.deepStrictEqual(plan.parts.map(part => [part.start, part.end, part.duration]), [[0, 6, 60], [6, 8, 20]]);
+    const exact = taskState.describeSplit(segments.slice(0, 6), { enabled: true, mode: 'duration', minutes: 0.5 });
+    assert.deepStrictEqual(exact.parts.map(part => [part.start, part.end, part.duration]), [[0, 3, 30], [3, 6, 30]]);
+    const oversized = taskState.describeSplit(
+      [{ duration: 90 }, { duration: 10 }, { duration: 10 }],
+      { enabled: true, mode: 'duration', minutes: 1 }
+    );
+    assert.deepStrictEqual(oversized.parts.map(part => [part.start, part.end]), [[0, 1], [1, 3]]);
+    const tooShort = taskState.describeSplit(segments, { enabled: true, mode: 'duration', minutes: 60 });
+    assert.strictEqual(tooShort.applied, false);
+    assert.strictEqual(tooShort.reason, '不足一个时长周期，仍输出一个视频');
+    const noDuration = taskState.describeSplit([{ uri: 'a.ts' }, { uri: 'b.ts' }], { enabled: true, mode: 'duration', minutes: 1 });
+    assert.strictEqual(noDuration.applied, false);
+    assert.strictEqual(noDuration.reason, '播放列表没有时长信息，仍输出一个视频');
+    const zeroInMiddle = taskState.describeSplit(
+      [{ duration: 10 }, { duration: 0 }, { duration: 10 }],
+      { enabled: true, mode: 'duration', minutes: 10 / 60 }
+    );
+    assert.deepStrictEqual(zeroInMiddle.parts.map(part => [part.start, part.end]), [[0, 1], [1, 3]]);
+  });
+
+  test('split jobs are independent tasks and a disabled split keeps the original task', () => {
+    const segments = Array.from({ length: 8 }, () => ({ duration: 10 }));
+    const source = { url: 'http://example/a.m3u8', taskName: '电影', headers: { Referer: 'http://example' }, split: { enabled: true, mode: 'count', count: 3 } };
+    let cursor = 1000;
+    const built = taskState.buildSplitJobs(source, segments, (count) => {
+      const base = cursor;
+      cursor += count;
+      return base;
+    });
+    assert.strictEqual(built.jobs.length, 3);
+    assert.strictEqual(source.taskName, '电影');
+    assert.strictEqual(source.splitPart, undefined);
+    assert.deepStrictEqual(built.jobs.map(job => job.taskName), ['电影_第01段', '电影_第02段', '电影_第03段']);
+    assert.deepStrictEqual(built.jobs.map(job => [job.splitPart.start, job.splitPart.end, job.id]), [[0, 3, 1000], [3, 6, 1001], [6, 8, 1002]]);
+    assert.strictEqual(built.jobs[2].headers.Referer, 'http://example');
+    assert.strictEqual(taskState.splitPartName('电影', 0, 100), '电影_第001段');
+    const unnamed = taskState.buildSplitJobs({ url: 'http://example/a.m3u8', taskName: '  ', split: { enabled: true, mode: 'count', count: 4 } }, segments, () => 50);
+    assert.strictEqual(unnamed.jobs[0].taskName, '50_第01段');
+    const skipped = taskState.buildSplitJobs(source, segments.slice(0, 2), () => 9);
+    assert.strictEqual(skipped.jobs.length, 1);
+    assert.strictEqual(skipped.jobs[0], source);
+    assert.strictEqual(taskState.splitStatusText(8, '00:01:20', built.plan), '点播资源解析成功，有 8 个片段，时长：00:01:20，已按每 3 个分片拆成 3 个视频，即将开始缓存...');
+    assert.strictEqual(taskState.splitStatusText(8, '00:01:20', { applied: false, reason: '' }), '点播资源解析成功，有 8 个片段，时长：00:01:20，即将开始缓存...');
+    const loaded = taskState.normalizeVideoList([{
+      id: 1000,
+      status: '下载中...1/3',
+      state: 'downloading',
+      segment_downloaded: 1,
+      segment_total: 3,
+      splitPart: { start: 0, end: 3, index: 0, count: 3, mode: 'count', value: 3 }
+    }]);
+    assert.deepStrictEqual(loaded.videos[0].splitPart, { start: 0, end: 3, index: 0, count: 3, mode: 'count', value: 3 });
+    assert.strictEqual(loaded.videos[0].state, 'stopped');
+  });
+
+  test('part bounds and encryption sequence stay on the original segment index', () => {
+    assert.deepStrictEqual(taskState.partBounds(10, null), { start: 0, end: 10 });
+    assert.deepStrictEqual(taskState.partBounds(10, { start: 6, end: 8 }), { start: 6, end: 8 });
+    assert.deepStrictEqual(taskState.partBounds(5, { start: 2, end: 9 }), { start: 2, end: 5 });
+    assert.deepStrictEqual(taskState.partBounds(4, { start: 9, end: 12 }), { start: 4, end: 4 });
+    assert.strictEqual(taskState.segmentIvIndex({ idx: 0 }), 0);
+    assert.strictEqual(taskState.segmentIvIndex({ idx: 2 }), 2);
+    assert.strictEqual(taskState.segmentIvIndex({ idx: 0, sequence: 6 }), 6);
+    const { Parser } = require('m3u8-parser');
+    const parser = new Parser();
+    parser.push([
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXT-X-TARGETDURATION:10',
+      '#EXT-X-PLAYLIST-TYPE:VOD',
+      '#EXTINF:10.0,',
+      'a.ts',
+      '#EXTINF:10.0,',
+      'b.ts',
+      '#EXTINF:10.0,',
+      'c.ts',
+      '#EXTINF:5.0,',
+      'd.ts',
+      '#EXT-X-ENDLIST'
+    ].join('\n'));
+    parser.end();
+    const parsed = taskState.describeSplit(parser.manifest.segments, { enabled: true, mode: 'duration', minutes: 0.5 });
+    assert.deepStrictEqual(parsed.parts.map(part => [part.start, part.end, part.duration]), [[0, 3, 30], [3, 4, 5]]);
+    assert.strictEqual(parser.manifest.endList, true);
+  });
+
   await testAsync('restored tasks are idle and can be started once', async () => {
     const registry = taskState.createRunRegistry();
     registry.initIdle(11);
