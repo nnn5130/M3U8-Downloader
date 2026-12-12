@@ -62,6 +62,14 @@ let globalConfigSaveVideoDir = '';
 
 const httpTimeout = { socket: 600000, request: 600000, response: 600000 };
 
+// download() 返回的是会触发 error 的流。断线时 got 还可能再抛一次，必须接住，否则进程会直接退出。
+// retries 交给下面的断线等待，避免库内部在超长超时上连试几次才把错误交出来。
+function downloadFile(uri, dir, options) {
+  const task = download(uri, dir, Object.assign({ retries: 0 }, options || {}));
+  if (task && typeof task.on === 'function') task.on('error', () => {});
+  return task;
+}
+
 const referer = `https://tools.heisir.cn/M3U8Soft-Client?v=${package_self.version}`;
 
 function transformConfig(config) {
@@ -674,18 +682,48 @@ class QueueObject {
     this.then = this.catch = this.fail = null;
     this.isActive = null;
     this.retry = 0;
+    this.permanentRetries = 0;
+    this.lastError = null;
+    this.waitReconnect = null;
+    this.requeue = null;
+    this._settled = false;
   }
   taskActive() {
     return typeof this.isActive !== 'function' || this.isActive();
   }
-  async callback(_callback) {
+  async settleSegment(filpath) {
+    if (this._settled) return;
+    this._settled = true;
+    if (!this.taskActive()) return;
+    let ready = false;
     try {
-      if (!this.taskActive()) return;
-      this.retry = this.retry + 1;
-      if (this.retry > 10) {
-        this.catch && this.catch();
-        return;
-      }
+      ready = fs.existsSync(filpath) && fs.statSync(filpath).size > 0;
+    } catch (error) {
+      ready = false;
+    }
+    if (ready) {
+      this.lastError = null;
+      this.then && this.then();
+      return;
+    }
+    const decision = taskState.segmentFailureAction(this.lastError, this.permanentRetries || 0);
+    this.permanentRetries = decision.permanentRetries;
+    if (!this.taskActive()) return;
+    if (decision.action === 'fail') {
+      logger.info(`URL:${this.url} | ${this.segment && this.segment.uri} download failed`);
+      this.fail && this.fail('多次尝试，下载片段失败');
+      return;
+    }
+    if (decision.action === 'reconnect') {
+      const proceed = this.waitReconnect ? await this.waitReconnect() : false;
+      if (!proceed || !this.taskActive()) return;
+    }
+    if (this.requeue) this.requeue(this);
+  }
+  async callback(_callback) {
+    let filpath = '';
+    try {
+      this._settled = false;
       if (!this.taskActive()) return;
 
       let partent_uri = this.url.replace(/([^\/]*\?.*$)|([^\/]*$)/g, '');
@@ -726,12 +764,13 @@ class QueueObject {
       }
 
       let filename = `${((this.idx + 1) + '').padStart(6, '0')}.ts`;
-      let filpath = path.join(this.dir, filename);
+      filpath = path.join(this.dir, filename);
       let filpath_dl = path.join(this.dir, filename + ".dl");
 
       logger.debug(`2 ${segment.uri}`, `${filename}`);
 
-      //检测文件是否存在
+      //检测文件是否存在。连接被重置或超时只快速试两次，然后进入断线等待，避免把任务判失败。
+      let transientHits = 0;
       for (let index = 0; index < 3 && !fs.existsSync(filpath); index++) {
         if (!this.taskActive()) break;
         // 下载的时候使用.dl后缀的文件名，下载完成后重命名
@@ -750,14 +789,23 @@ class QueueObject {
           }
           //aria2Client && aria2Client.call("addUri", [uri_ts], { dir:that.dir, out: filename + ".dl", split: "16", header: _headers});
           //break;
-          await download(uri_ts, that.dir, { filename: filename + ".dl", timeout: httpTimeout, headers: that.headers, agent: proxy_agent }).catch((err) => {
+          await downloadFile(uri_ts, that.dir, { filename: filename + ".dl", timeout: httpTimeout, headers: that.headers, agent: proxy_agent }).catch((err) => {
             logger.error(err)
+            that.lastError = err;
             if (fs.existsSync(filpath_dl)) fs.unlinkSync(filpath_dl);
           });
         }
-        if (!fs.existsSync(filpath_dl)) continue;
-        if (fs.statSync(filpath_dl).size <= 0) {
+        // 已经下完的片段照常落盘。停止只是不再排队，避免重新开始时把这些分片再请求一遍。
+        if (fs.existsSync(filpath_dl) && fs.statSync(filpath_dl).size <= 0) {
           fs.unlinkSync(filpath_dl);
+        }
+        if (!fs.existsSync(filpath_dl)) {
+          if (!this.taskActive()) break;
+          if (taskState.isTransientNetworkError(that.lastError)) {
+            transientHits++;
+            if (transientHits >= 2) break;
+          }
+          continue;
         }
 
         if (segment.key != null && segment.key.method != null) {
@@ -797,7 +845,16 @@ class QueueObject {
             }
 
             if (/^http/.test(key_uri)) {
-              await download(key_uri, that.dir, { filename: "aes.key", headers: that.headers, timeout: httpTimeout, agent: proxy_agent }).catch(console.error);
+              await downloadFile(key_uri, that.dir, { filename: "aes.key", headers: that.headers, timeout: httpTimeout, agent: proxy_agent }).catch((err) => {
+                logger.error(err);
+                that.lastError = err;
+              });
+              if (!fs.existsSync(aes_path) && taskState.isTransientNetworkError(that.lastError)) {
+                if (!that.taskActive()) return;
+                transientHits++;
+                if (transientHits >= 2) break;
+                continue;
+              }
             }
             else if (/^file:\/\/\//.test(key_uri)) {
               key_uri = key_uri.replace('file:///', '')
@@ -843,12 +900,14 @@ class QueueObject {
                 fs.unlinkSync(filpath_dl);
 
               if (that.taskActive()) that.then && that.then();
+              return;
             } catch (error) {
               logger.error(error)
+              that.lastError = error;
               if (fs.existsSync(filpath_dl))
                 fs.unlinkSync(filpath_dl);
+              continue;
             }
-            return;
           }
         }
         else {
@@ -857,15 +916,17 @@ class QueueObject {
         }
       }
       if (!this.taskActive()) return;
-      if (fs.existsSync(filpath)) {
-        this.then && this.then();
-      }
-      else {
-        this.catch && this.catch();
-      }
+      await this.settleSegment(filpath);
     }
     catch (e) {
       logger.error(e);
+      this.lastError = this.lastError || e;
+      if (!this.taskActive() || !filpath) return;
+      try {
+        await this.settleSegment(filpath);
+      } catch (error) {
+        logger.error(error);
+      }
     }
     finally {
       _callback();
@@ -959,37 +1020,60 @@ async function startDownload(object, iidx) {
     notifyTask(created ? 'task-notify-create' : 'task-notify-update', video);
     if (!run.isActive()) return;
 
+    const reconnect = taskState.createReconnectGate();
+    const waitReconnect = () => reconnect.wait(
+      () => run.isActive() && video && video.success !== false,
+      () => {
+        if (!run.isActive() || !video || video.success === false) return;
+        taskState.markReconnect(video, (item) => notifyTask('task-notify-update', item));
+      }
+    );
+
     let parser = new Parser();
     if (/^file:\/\/\//g.test(url_src)) {
       parser.push(fs.readFileSync(url_src.replace(/^file:\/\/\//, '')));
       parser.end();
     }
     else {
-      for (let index = 0; index < 3 && run.isActive(); index++) {
-        let response = null;
-        try {
-          response = await got(url_src, {
-            headers: headers, timeout: httpTimeout, agent: proxy_agent, https: {
-              rejectUnauthorized: false
+      while (run.isActive()) {
+        parser = new Parser();
+        let playlistError = null;
+        for (let index = 0; index < 3 && run.isActive(); index++) {
+          let response = null;
+          try {
+            response = await got(url_src, {
+              headers: headers, timeout: httpTimeout, retry: 0, agent: proxy_agent, https: {
+                rejectUnauthorized: false
+              }
+            });
+          } catch (error) {
+            playlistError = error;
+            logger.error(error);
+          }
+          if (!run.isActive()) return;
+          if (response && response.body != null && response.body != '') {
+            playlistError = null;
+            parser.push(response.body);
+            parser.end();
+            if ((!parser.manifest.segments || !parser.manifest.segments.length)
+              && parser.manifest.playlists && parser.manifest.playlists.length >= 1) {
+              url_src = url.resolve(url_src, parser.manifest.playlists[0].uri);
+              logger.info(`redirect ${parser.manifest.playlists[0].uri} to ${url_src} index:${index}`);
+              index = 0;
+              parser = new Parser();
+              continue;
             }
-          });
-        } catch (error) {
-          logger.error(error);
+            break;
+          }
         }
         if (!run.isActive()) return;
-        if (response && response.body != null && response.body != '') {
-          parser.push(response.body);
-          parser.end();
-          if ((!parser.manifest.segments || !parser.manifest.segments.length)
-            && parser.manifest.playlists && parser.manifest.playlists.length >= 1) {
-            url_src = url.resolve(url_src, parser.manifest.playlists[0].uri);
-            logger.info(`redirect ${parser.manifest.playlists[0].uri} to ${url_src} index:${index}`);
-            index = 0;
-            parser = new Parser();
-            continue;
-          }
+        if (parser.manifest && parser.manifest.segments && parser.manifest.segments.length) {
+          reconnect.noteSuccess();
           break;
         }
+        if (!taskState.isTransientNetworkError(playlistError)) break;
+        const proceed = await waitReconnect();
+        if (!proceed || !run.isActive()) return;
       }
     }
     if (!run.isActive()) return;
@@ -1162,24 +1246,20 @@ async function startDownload(object, iidx) {
         qo.segment = segments[iSeg];
         qo.isActive = () => run.isActive();
         qo.fail = failDownload;
+        qo.waitReconnect = waitReconnect;
+        qo.requeue = function (item) {
+          if (!run.isActive() || video.success === false) return;
+          tsQueues.push(item);
+        };
         qo.then = function () {
           if (!run.isActive() || video.success === false) return;
+          reconnect.noteSuccess();
           count_downloaded = count_downloaded + 1
           video.segment_downloaded = count_downloaded;
           video.state = 'downloading';
           video.status = `下载中...${count_downloaded}/${count_seg}`
           notifyTask('task-notify-update', video);
         };
-        qo.catch = function () {
-          if (!run.isActive()) return;
-          if (this.retry < 10) {
-            tsQueues.push(this);
-          }
-          else {
-            logger.info(`URL:${video.url} | ${this.segment.uri} download failed`);
-            failDownload("多次尝试，下载片段失败");
-          }
-        }
         tsQueues.push(qo);
       });
       tsQueues.resume();
@@ -1292,23 +1372,38 @@ async function startDownloadLive(object) {
     let partent_uri = mediaUrl.replace(/([^\/]*\?.*$)|([^\/]*$)/g, '');
     let segmentSet = new Set();
     let ffmpegObj = null;
+    const liveReconnect = taskState.createReconnectGate();
+    const waitLive = () => liveReconnect.wait(
+      () => run.isActive(),
+      () => {
+        if (!run.isActive() || !video) return;
+        taskState.markReconnect(video, (item) => notifyTask('task-notify-update', item));
+      }
+    );
 
     while (run.isActive()) {
       try {
         let response = null;
+        let playlistError = null;
         try {
           response = await got(mediaUrl, {
-            headers: headers, timeout: httpTimeout, agent: proxy_agent, https: {
+            headers: headers, timeout: httpTimeout, retry: 0, agent: proxy_agent, https: {
               rejectUnauthorized: false
             }
           });
         } catch (error) {
+          playlistError = error;
           logger.error(error);
         }
         if (!run.isActive()) break;
         if (response == null || response.body == null || response.body == '') {
+          if (taskState.isTransientNetworkError(playlistError)) {
+            const proceed = await waitLive();
+            if (proceed && run.isActive()) continue;
+          }
           break;
         }
+        liveReconnect.noteSuccess();
         let parser = new Parser();
         parser.push(response.body);
         parser.end();
@@ -1355,7 +1450,9 @@ async function startDownloadLive(object) {
                 break;
               }
 
-              await download(uri_ts, dir, { filename: filename + ".dl", timeout: httpTimeout, headers: headers, agent: proxy_agent }).catch((err) => {
+              let segmentError = null;
+              await downloadFile(uri_ts, dir, { filename: filename + ".dl", timeout: httpTimeout, headers: headers, agent: proxy_agent }).catch((err) => {
+                segmentError = err;
                 logger.error(err)
                 if (fs.existsSync(filpath_dl)) {
                   fs.unlinkSync(filpath_dl);
@@ -1427,11 +1524,17 @@ async function startDownloadLive(object) {
                 video.segment_downloaded = count_downloaded;
                 video.segment_total = Math.max(video.segment_total || 0, count_downloaded);
                 if (run.isActive()) {
+                  liveReconnect.noteSuccess();
                   video.state = 'downloading';
                   video.status = `直播中... [${count_downloaded}]`;
                   notifyTask('task-notify-update', video);
                 }
                 break;
+              }
+              if (taskState.isTransientNetworkError(segmentError)) {
+                const proceed = await waitLive();
+                if (!proceed || !run.isActive()) break;
+                index = -1;
               }
             }
           }
