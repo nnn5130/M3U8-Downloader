@@ -555,6 +555,163 @@ async function main() {
     assert.strictEqual(parser.manifest.endList, true);
   });
 
+  test('fmp4 init segment stays beside the fragments and a later part still gets its map', () => {
+    const { Parser } = require('m3u8-parser');
+    const parser = new Parser();
+    parser.push([
+      '#EXTM3U',
+      '#EXT-X-VERSION:7',
+      '#EXT-X-TARGETDURATION:6',
+      '#EXT-X-PLAYLIST-TYPE:VOD',
+      '#EXT-X-MAP:URI="init.m4s?cv=v1&ut=1797010842&rp=p03"',
+      '#EXTINF:6.0,',
+      'seg-0.m4s?cv=v1&ut=1797010842&rp=p03',
+      '#EXTINF:6.0,',
+      'seg-1.m4s?cv=v1&ut=1797010842&rp=p03',
+      '#EXT-X-MAP:URI="init-b.m4s"',
+      '#EXTINF:6.0,',
+      'seg-2.m4s?cv=v1&ut=1797010842&rp=p03',
+      '#EXT-X-MAP:URI="init.m4s?cv=v1&ut=1797010842&rp=p03"',
+      '#EXTINF:6.0,',
+      'seg-3.m4s?cv=v1&ut=1797010842&rp=p03',
+      '#EXT-X-ENDLIST'
+    ].join('\n'));
+    parser.end();
+    const segments = parser.manifest.segments;
+    assert.strictEqual(segments.length, 4);
+    assert.strictEqual(segments[0].map.uri, 'init.m4s?cv=v1&ut=1797010842&rp=p03');
+    assert.strictEqual(segments[1].map, segments[0].map);
+    assert.deepStrictEqual(taskState.initGroups(segments).map(group => group.start), [0, 2, 3]);
+    assert.deepStrictEqual(taskState.mergeInputFiles('/videos', segments).map(file => path.basename(file)), [
+      '000001.init.ts', '000001.ts', '000002.ts', '000003.init.ts', '000003.ts', '000004.init.ts', '000004.ts'
+    ]);
+    const tail = segments.slice(1);
+    assert.strictEqual(tail[0].map.uri, segments[0].map.uri);
+    assert.deepStrictEqual(taskState.mergeInputFiles('/videos', tail).map(file => path.basename(file)), [
+      '000001.init.ts', '000001.ts', '000002.init.ts', '000002.ts', '000003.init.ts', '000003.ts'
+    ]);
+    assert.strictEqual(taskState.initGroups(segments.slice(0, 2)).length, 1);
+    assert.deepStrictEqual(taskState.initGroups([{ uri: 'a.ts' }, { uri: 'b.ts' }]), []);
+    assert.deepStrictEqual(
+      taskState.mergeInputFiles('/videos', [{ uri: 'a.ts' }, { uri: 'b.ts' }]).map(file => path.basename(file)),
+      ['000001.ts', '000002.ts']
+    );
+    const base = 'https://vod-archive-global-cdn-z02.sooplive.com/spkt/vod/20261211/855/299243855/REGL_F638101A_299243855_2_1000k.mp4/manifest.m3u8?cv=v1&ut=1797010842&rp=p03';
+    assert.strictEqual(
+      taskState.resolveMediaUri(base, segments[0].map.uri, ''),
+      'https://vod-archive-global-cdn-z02.sooplive.com/spkt/vod/20261211/855/299243855/REGL_F638101A_299243855_2_1000k.mp4/init.m4s?cv=v1&ut=1797010842&rp=p03'
+    );
+    assert.notStrictEqual(
+      taskState.mapIdentity({ uri: 'main.mp4', byterange: { length: 720, offset: 0 } }),
+      taskState.mapIdentity({ uri: 'main.mp4', byterange: { length: 800, offset: 0 } })
+    );
+    assert.strictEqual(taskState.sliceByteRange(Buffer.from('abcdefghijklmnopqrstuvwxyz'), { length: 4, offset: 2 }).toString(), 'cdef');
+    assert.strictEqual(taskState.initializationNeedsDecrypt({ uri: 'init.mp4', key: { method: 'AES-128', uri: 'k' } }), true);
+    assert.strictEqual(taskState.initializationNeedsDecrypt({ uri: 'init.mp4', key: { method: 'SAMPLE-AES', uri: 'k' } }), false);
+    assert.strictEqual(taskState.initializationNeedsDecrypt({ uri: 'init.mp4' }), false);
+  });
+
+  test('manual merge inserts the init that applies and does not rewrite segment bytes', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'm3u8-order-'));
+    try {
+      fs.writeFileSync(path.join(dir, '000001.init.ts'), Buffer.from('init-a'));
+      fs.writeFileSync(path.join(dir, '000001.ts'), Buffer.from('media-1'));
+      fs.writeFileSync(path.join(dir, '000002.ts'), Buffer.from('media-2'));
+      fs.writeFileSync(path.join(dir, '000003.init.ts'), Buffer.from('init-b'));
+      fs.writeFileSync(path.join(dir, '000003.ts'), Buffer.from('media-3'));
+      const onlyLater = taskState.orderFragmentFiles([
+        path.join(dir, '000003.ts'),
+        path.join(dir, '000002.ts')
+      ], fs);
+      assert.deepStrictEqual(onlyLater.map(file => path.basename(file)), [
+        '000001.init.ts', '000002.ts', '000003.init.ts', '000003.ts'
+      ]);
+      const onlyLast = taskState.orderFragmentFiles([path.join(dir, '000003.ts')], fs);
+      assert.deepStrictEqual(onlyLast.map(file => path.basename(file)), ['000003.init.ts', '000003.ts']);
+      const head = taskState.orderFragmentFiles([
+        path.join(dir, '000002.ts'),
+        path.join(dir, '000001.ts')
+      ], fs);
+      assert.deepStrictEqual(head.map(file => path.basename(file)), ['000001.init.ts', '000001.ts', '000002.ts']);
+      assert.strictEqual(fs.readFileSync(path.join(dir, '000001.ts')).toString(), 'media-1');
+      const segment = Buffer.from('already-downloaded');
+      const segPath = path.join(dir, '000004.ts');
+      fs.writeFileSync(segPath, segment);
+      assert.strictEqual(taskState.writeBytesIfAbsent(path.join(dir, '000004.init.ts'), Buffer.from('init-c'), fs), true);
+      assert.strictEqual(taskState.writeBytesIfAbsent(path.join(dir, '000004.init.ts'), Buffer.from('other'), fs), false);
+      assert.strictEqual(fs.readFileSync(path.join(dir, '000004.init.ts')).toString(), 'init-c');
+      assert.deepStrictEqual(fs.readFileSync(segPath), segment);
+      assert.throws(() => taskState.writeBytesIfAbsent(path.join(dir, '000005.init.ts'), Buffer.alloc(0), fs), /empty initialization segment/);
+      assert.ok(!fs.existsSync(path.join(dir, '000005.init.ts')));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('aes-128 init segment uses the same key and sequence iv as a media segment', () => {
+    const crypto = require('crypto');
+    const hexKey = '00112233445566778899aabbccddeeff';
+    const key = taskState.keyBufferFromMaterial(Buffer.from(hexKey, 'utf8'));
+    assert.strictEqual(key.toString('hex'), hexKey);
+    const iv = taskState.ivBufferFromSequence(6);
+    assert.deepStrictEqual(iv, Buffer.from((6).toString(16).padStart(32, '0'), 'hex'));
+    const plain = Buffer.from('initialization-segment!!');
+    const cipher = crypto.createCipheriv('aes-128-cbc', key, iv);
+    const encrypted = Buffer.concat([cipher.update(plain), cipher.final()]);
+    assert.deepStrictEqual(taskState.decryptAesCbc(encrypted, 'AES-128', key, iv), plain);
+    const override = taskState.keyIvFromOverride(hexKey + iv.toString('hex'), 0);
+    assert.deepStrictEqual(override.key, key);
+    assert.deepStrictEqual(override.iv, iv);
+  });
+
+  await testAsync('existing segment files are left untouched when the init segment is saved', async () => {
+    const initSegment = require('../lib/init-segment');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'm3u8-init-'));
+    try {
+      const segment = Buffer.from('segment-bytes-not-init');
+      fs.writeFileSync(path.join(dir, '000001.ts'), segment);
+      const init = Buffer.from('init-bytes');
+      let fetches = 0;
+      const segments = [{ uri: 'seg.m4s', duration: 6, map: { uri: 'init.m4s?cv=v1&ut=1&rp=p03' } }];
+      const once = await initSegment.ensureInitializationSegments({
+        dir: dir,
+        playlistUrl: 'https://cdn.example/vod/index.m3u8?cv=v1',
+        segments: segments,
+        fs: fs,
+        fetchBytes: async (uri) => {
+          fetches += 1;
+          assert.strictEqual(uri, 'https://cdn.example/vod/init.m4s?cv=v1&ut=1&rp=p03');
+          return init;
+        }
+      });
+      assert.strictEqual(once.downloaded, 1);
+      assert.deepStrictEqual(fs.readFileSync(path.join(dir, '000001.ts')), segment);
+      assert.deepStrictEqual(fs.readFileSync(path.join(dir, '000001.init.ts')), init);
+      const again = await initSegment.ensureInitializationSegments({
+        dir: dir,
+        playlistUrl: 'https://cdn.example/vod/index.m3u8?cv=v1',
+        segments: segments,
+        fs: fs,
+        fetchBytes: async () => {
+          fetches += 1;
+          return Buffer.from('replacement');
+        }
+      });
+      assert.strictEqual(again.downloaded, 0);
+      assert.strictEqual(fetches, 1);
+      assert.deepStrictEqual(fs.readFileSync(path.join(dir, '000001.init.ts')), init);
+      assert.deepStrictEqual(fs.readFileSync(path.join(dir, '000001.ts')), segment);
+      const fileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'm3u8-file-init-'));
+      fs.writeFileSync(path.join(fileDir, 'init.mp4'), Buffer.from('0123456789abcdef'));
+      const uri = taskState.resolveMediaUri('file:///' + path.join(fileDir, 'index.m3u8'), 'init.mp4?cv=1', '');
+      const sliced = await initSegment.fetchResourceBytes(uri, { fs: fs, byterange: { length: 4, offset: 4 } });
+      assert.strictEqual(sliced.toString(), '4567');
+      fs.rmSync(fileDir, { recursive: true, force: true });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   await testAsync('restored tasks are idle and can be started once', async () => {
     const registry = taskState.createRunRegistry();
     registry.initIdle(11);

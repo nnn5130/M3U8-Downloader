@@ -31,6 +31,7 @@ const { HttpProxyAgent, HttpsProxyAgent } = require('hpagent');
 const url = require('url');
 const GA4 = require('./GA4');
 const taskState = require('./lib/task-state');
+const initSegment = require('./lib/init-segment');
 const updateCheck = require('./lib/update-check');
 
 contextMenu({ showCopyImage: false, showCopyImageAddress: false, showInspectElement: false, showServices: false });
@@ -127,6 +128,84 @@ function downloadFile(uri, dir, options) {
   const task = download(uri, dir, Object.assign({ retries: 0 }, options || {}));
   if (task && typeof task.on === 'function') task.on('error', () => {});
   return task;
+}
+
+// 断线时和分片一样等待恢复。404 这类明确拒绝试几次后失败，避免把任务一直挂住。
+async function fetchInitBytes(uri, byterange, hooks) {
+  const settings = hooks || {};
+  const active = settings.isActive;
+  const wait = settings.wait;
+  let lastError = null;
+  let permanent = 0;
+  while (true) {
+    if (typeof active === 'function' && !active()) {
+      const stopped = new Error('stopped');
+      stopped.code = 'ESTOP';
+      throw stopped;
+    }
+    try {
+      return await initSegment.fetchResourceBytes(uri, {
+        byterange: byterange,
+        got: got,
+        headers: settings.headers,
+        timeout: httpTimeout,
+        agent: proxy_agent,
+        fs: fs
+      });
+    } catch (error) {
+      lastError = error;
+      logger.error(error);
+      if (typeof active === 'function' && !active()) {
+        const stopped = new Error('stopped');
+        stopped.code = 'ESTOP';
+        throw stopped;
+      }
+      if (taskState.isTransientNetworkError(error) && typeof wait === 'function') {
+        const proceed = await wait();
+        if (!proceed) {
+          const stopped = new Error('stopped');
+          stopped.code = 'ESTOP';
+          throw stopped;
+        }
+        continue;
+      }
+      permanent += 1;
+      if (permanent >= 3) throw lastError || error;
+    }
+  }
+}
+
+async function readInitializationBytes(map, playlistUrl, urlPrefix, hooks) {
+  const uri = taskState.resolveMediaUri(playlistUrl, map && map.uri, urlPrefix);
+  const bytes = await fetchInitBytes(uri, map && map.byterange, hooks);
+  if (!bytes || !bytes.length) throw new Error('empty initialization segment');
+  return bytes;
+}
+
+async function decryptInitialization(bytes, group, sequence, context) {
+  const map = group && group.map;
+  if (!taskState.initializationNeedsDecrypt(map)) return bytes;
+  const keyInfo = map.key;
+  const settings = context || {};
+  let key = null;
+  let iv = null;
+  if (settings.myKeyIV) {
+    const material = taskState.keyIvFromOverride(settings.myKeyIV, sequence);
+    key = material.key;
+    iv = material.iv;
+  } else {
+    if (!keyInfo.uri) throw new Error('encryption key uri missing');
+    const aesPath = path.join(settings.dir, 'aes.key');
+    if (taskState.fileSize(aesPath, fs) <= 0) {
+      const keyUri = taskState.resolveMediaUri(settings.playlistUrl, keyInfo.uri, settings.urlPrefix);
+      const keyBytes = await fetchInitBytes(keyUri, null, settings.hooks);
+      if (!keyBytes || !keyBytes.length) throw new Error('empty encryption key');
+      fs.writeFileSync(aesPath, keyBytes);
+    }
+    key = taskState.keyBufferFromMaterial(fs.readFileSync(aesPath));
+    iv = taskState.ivBufferFromKey(keyInfo, sequence);
+  }
+  return taskState.decryptAesCbc(bytes, keyInfo.method, key, iv);
 }
 
 const referer = `https://tools.heisir.cn/M3U8Soft-Client?v=${package_self.version}`;
@@ -1200,14 +1279,15 @@ async function startDownload(object, iidx) {
       video.state = 'merging';
       video.status = "已完成，合并中...";
       notifyTask('task-notify-end', video);
-      let fileSegments = [];
-      for (let iSeg = 0; iSeg < segments.length; iSeg++) {
-        let filpath = path.join(dir, taskState.segmentFileName(iSeg));
-        if (fs.existsSync(filpath)) {
-          fileSegments.push(filpath);
-        }
+      const orderedInputs = taskState.mergeInputFiles(dir, segments);
+      const missingInit = orderedInputs.filter(file => taskState.isInitFile(file) && taskState.fileSize(file, fs) <= 0);
+      if (missingInit.length) {
+        failDownload('下载失败，初始化片段未完成');
+        logger.error(`[${url_src}] initialization segment missing`);
+        return;
       }
-      if (!fileSegments.length) {
+      let fileSegments = orderedInputs.filter(file => taskState.fileSize(file, fs) > 0);
+      if (!fileSegments.some(file => !taskState.isInitFile(file))) {
         failDownload('下载失败，请检查链接有效性');
         logger.error(`[${url_src}] 下载失败，请检查链接有效性`);
         return;
@@ -1313,6 +1393,45 @@ async function startDownload(object, iidx) {
         persistVideos();
       }
     };
+
+    const initHooks = {
+      isActive: () => run.isActive(),
+      wait: waitReconnect,
+      headers: headers
+    };
+    try {
+      const groups = taskState.initGroups(segments);
+      const initMissing = groups.some(group => taskState.fileSize(path.join(dir, taskState.initFileName(group.start)), fs) <= 0);
+      if (initMissing) {
+        video.status = '下载初始化片段...';
+        video.state = 'downloading';
+        notifyTask('task-notify-update', video);
+      }
+      const savedInit = await initSegment.ensureInitializationSegments({
+        dir: dir,
+        playlistUrl: url_src,
+        urlPrefix: url_prefix,
+        segments: segments,
+        fs: fs,
+        isActive: () => run.isActive(),
+        fetchBytes: (uri, byterange) => fetchInitBytes(uri, byterange, initHooks),
+        decrypt: (bytes, group) => decryptInitialization(bytes, group, rangeStart + group.start, {
+          dir: dir,
+          playlistUrl: url_src,
+          urlPrefix: url_prefix,
+          headers: headers,
+          myKeyIV: myKeyIV,
+          hooks: initHooks
+        })
+      });
+      if (savedInit.downloaded) logger.info(`saved initialization segments ${savedInit.downloaded} -> ${dir}`);
+      reconnect.noteSuccess();
+    } catch (error) {
+      logger.error(error);
+      if (!error || error.code !== 'ESTOP') failDownload('下载失败，初始化片段未完成');
+      return;
+    }
+    if (!run.isActive()) return;
 
     if (!plan.pending.length) {
       await queueFinished();
@@ -1466,6 +1585,7 @@ async function startDownloadLive(object) {
     let count_downloaded = video.segment_downloaded || 0;
     let partent_uri = mediaUrl.replace(/([^\/]*\?.*$)|([^\/]*$)/g, '');
     let segmentSet = new Set();
+    let pushedInitIdentity = '';
     let ffmpegObj = null;
     const liveReconnect = taskState.createReconnectGate();
     const waitLive = () => liveReconnect.wait(
@@ -1564,6 +1684,21 @@ async function startDownloadLive(object) {
                 }
               }
               if (fs.existsSync(filpath)) {
+                let initBytes = null;
+                const initIdentity = taskState.mapIdentity(segment && segment.map);
+                if (initIdentity && initIdentity !== pushedInitIdentity && fs.existsSync(ffmpegPath)) {
+                  try {
+                    initBytes = await readInitializationBytes(segment.map, mediaUrl, '', {
+                      isActive: () => run.isActive(),
+                      wait: waitLive,
+                      headers: headers
+                    });
+                  } catch (error) {
+                    logger.error(error);
+                    if (error && error.code === 'ESTOP') break;
+                    continue;
+                  }
+                }
                 segmentSet.add(segment.uri);
                 if (ffmpegObj == null) {
                   let outPathMP4 = path.join(dir, id + '.mp4');
@@ -1611,6 +1746,10 @@ async function startDownloadLive(object) {
                 }
 
                 if (ffmpegInputStream) {
+                  if (initBytes && initBytes.length) {
+                    ffmpegInputStream.push(initBytes);
+                    pushedInitIdentity = initIdentity;
+                  }
                   ffmpegInputStream.push(fs.readFileSync(filpath));
                   fs.unlinkSync(filpath);
                 }
@@ -1854,64 +1993,54 @@ ipcMain.on('open-select-m3u8', function (event, arg) {
   });
 });
 
+function listFragmentDirectory(target) {
+  if (!target) return [];
+  try {
+    if (!fs.statSync(target).isDirectory()) return [];
+  } catch (error) {
+    return [];
+  }
+  let names = [];
+  try {
+    names = fs.readdirSync(target);
+  } catch (error) {
+    return [];
+  }
+  const files = names.filter(name => /\.ts$/i.test(name)).map(name => path.join(target, name));
+  return taskState.orderFragmentFiles(files, fs);
+}
+
+function preferFragmentFiles(paths) {
+  const list = Array.isArray(paths) ? paths : [];
+  const ts = list.filter(file => /\.ts$/i.test(String(file || '')));
+  return taskState.orderFragmentFiles(ts.length ? ts : list, fs);
+}
+
 ipcMain.on('open-select-ts-dir', function (event, arg) {
   if (arg) {
-    let files = [];
-    try {
-      files = fs.readdirSync(result.filePaths[0])
-    } catch (error) {
-
-    }
-    if (files && files.length > 0) {
-      let _files = files.filter((f) => {
-        return f.endsWith('.ts') || f.endsWith('.TS')
-      });
-      if (_files.length) {
-        event.sender.send("open-select-ts-select-reply", _files);
-        return;
-      }
+    const listed = listFragmentDirectory(arg);
+    if (listed.length) {
+      event.sender.send('open-select-ts-dir-reply', arg);
+      event.sender.send('open-select-ts-select-reply', listed);
     }
     return;
   }
   dialog.showOpenDialog(mainWindow, {
     title: "请选择欲合并的TS文件",
-    properties: ['openFile', 'multiSelections'],
+    properties: ['openFile', 'openDirectory', 'multiSelections'],
     filters: [{ name: '视频片段', extensions: ['ts'] }, { name: '所有文件', extensions: ['*'] }]
   }).then(result => {
-    if (!result.canceled && result.filePaths.length >= 1) {
-      if (result.filePaths.length == 1) {
-        event.sender.send("open-select-ts-dir-reply", result.filePaths[0]);
-
-        let files = [];
-        try {
-          files = fs.readdirSync(result.filePaths[0])
-        } catch (error) {
-
-        }
-        if (files && files.length > 0) {
-          let _files = files.filter((f) => {
-            return f.endsWith('.ts') || f.endsWith('.TS')
-          });
-          if (_files && _files.length) {
-            event.sender.send("open-select-ts-select-reply", _files);
-            return;
-          }
-          else {
-            event.sender.send("open-select-ts-select-reply", files);
-            return;
-          }
-        }
-      }
-      let _files = result.filePaths.filter((f) => {
-        return f.endsWith('.ts') || f.endsWith('.TS')
-      });
-      if (_files && _files.length) {
-        event.sender.send("open-select-ts-select-reply", _files);
-      }
-      else {
-        event.sender.send("open-select-ts-select-reply", result.filePaths);
+    if (result.canceled || !result.filePaths || !result.filePaths.length) return;
+    if (result.filePaths.length === 1) {
+      const listed = listFragmentDirectory(result.filePaths[0]);
+      if (listed.length) {
+        event.sender.send('open-select-ts-dir-reply', result.filePaths[0]);
+        event.sender.send('open-select-ts-select-reply', listed);
+        return;
       }
     }
+    event.sender.send('open-select-ts-dir-reply', result.filePaths[0]);
+    event.sender.send('open-select-ts-select-reply', preferFragmentFiles(result.filePaths));
   }).catch(err => {
     logger.error(`showOpenDialog ${err}`)
   });
@@ -1928,11 +2057,17 @@ ipcMain.on('start-merge-ts', async function (event, task) {
   }
   let outPathMP4 = path.join(dir, `${new Date().getTime()}.mp4`);
 
+  const mergeFiles = preferFragmentFiles(task.ts_files);
+  if (!mergeFiles.length) {
+    mainWindow.webContents.send('start-merge-ts-status', { code: -2, progress: 100, status: '合并出错|没有可合并的片段' });
+    return;
+  }
+
   if (fs.existsSync(ffmpegPath)) {
     mainWindow.webContents.send('start-merge-ts-status', { code: 0, progress: 1, status: '开始合并...' });
-    ffmpegInputStream = new FFmpegStreamReadable(null);
+    const mergeStream = new FFmpegStreamReadable(null);
 
-    let ffmpegObj = new ffmpeg(ffmpegInputStream)
+    let ffmpegObj = new ffmpeg(mergeStream)
       .setFfmpegPath(ffmpegPath)
       .videoCodec(task.mergeType == 'speed' ? 'copy' : 'libx264')
       .audioCodec(task.mergeType == 'speed' ? 'copy' : 'aac')
@@ -1950,18 +2085,17 @@ ipcMain.on('start-merge-ts', async function (event, task) {
         logger.info(JSON.stringify(info));
         mainWindow.webContents.send('start-merge-ts-status', { code: 0, progress: -1, status: JSON.stringify(info) });
       });
-    let count = task.ts_files.length
-    let _last = '';
+    let count = mergeFiles.length
     for (let index = 0; index < count; index++) {
-      const file = task.ts_files[index];
-      ffmpegInputStream.push(fs.readFileSync(file));
-      while (ffmpegInputStream._readableState.length > 0) {
+      const file = mergeFiles[index];
+      mergeStream.push(fs.readFileSync(file));
+      while (mergeStream._readableState.length > 0) {
         await sleep(200);
       }
       let precent = Number.parseInt((index + 1) * 100 / count);
       mainWindow.webContents.send('start-merge-ts-status', { code: 0, progress: precent, status: `合并中...[${precent}%]` });
     }
-    ffmpegInputStream.push(null);
+    mergeStream.push(null);
   }
   else {
     mainWindow.webContents.send('start-merge-ts-status', { code: -1, progress: 100, status: '未检测到FFMPEG,不进行合并操作。' });
