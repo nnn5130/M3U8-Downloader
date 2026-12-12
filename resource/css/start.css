@@ -296,6 +296,10 @@ html,body,#app,#app section,#app section .main{
     padding: 2px 10px;
     font-size: 14px;
 }
+.heisir .main .TaskList .item input[type=button]:disabled{
+    background: #c0c4cc;
+    cursor: default;
+}
 .heisir .main .TaskList .empty{
     width: 100%;
     height: 100%;

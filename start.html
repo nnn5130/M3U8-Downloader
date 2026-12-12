@@ -96,8 +96,8 @@
                       <input class="del" opt="delvideo" :data="o.id" type="button" value="删除" @click="clickItemOptData">
                       <input class="play" opt="playvideo" :data="o.videopath" type="button" value="播放"
                         @click="clickItemOptData">
-                      <input class="StartStop" opt="StartOrStop" :data="o.id" type="button" value="停止"
-                        @click="clickItemOptData">
+                      <input class="StartStop" opt="StartOrStop" :data="o.id" type="button" :value="startStopLabel(o)"
+                        :disabled="isStartStopDisabled(o)" @click="clickItemOptData">
                     </div>
                   </div>
                 </li>
