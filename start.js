@@ -1,5 +1,6 @@
 const { ipcRenderer } = require('electron');
 const { shell } = require('electron');
+const taskState = require('./lib/task-state');
 
 const _app = new Vue({
   el: '#app',
@@ -200,11 +201,14 @@ const _app = new Vue({
     },
     clickItemOptData: function (e) {
       let that = e.target;
-      var opt = that.getAttribute('opt');
-      if (opt == "StartOrStop") {
-        that.value = that.value == "停止" ? "重新开始" : "停止";
-      }
+      if (!that || that.disabled) return;
       ipcRenderer.send(that.getAttribute('opt'), that.getAttribute('data'));
+    },
+    startStopLabel: function (video) {
+      return taskState.startStopLabel(video);
+    },
+    isStartStopDisabled: function (video) {
+      return taskState.isStartStopDisabled(video);
     },
     getPlaylistLabel: function (playlist) {
       if (!playlist || !playlist.attributes) return '';

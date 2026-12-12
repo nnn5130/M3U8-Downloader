@@ -1,5 +1,12 @@
 const os = require('os')
 const { app, BrowserWindow, Tray, ipcMain, shell, Menu, dialog, nativeImage, session } = require('electron');
+if (process.env.M3U8_USER_DATA) {
+  app.setPath('userData', process.env.M3U8_USER_DATA);
+}
+if (process.env.M3U8_REMOTE_DEBUG_PORT) {
+  app.commandLine.appendSwitch('remote-debugging-address', '127.0.0.1');
+  app.commandLine.appendSwitch('remote-debugging-port', process.env.M3U8_REMOTE_DEBUG_PORT);
+}
 const isDev = require('electron-is-dev');
 const { spawn } = require('child_process');
 const path = require('path');
@@ -16,13 +23,15 @@ const package_self = require('./package.json');
 const appInfo = package_self;
 const winston = require('winston');
 const nconf = require('nconf');
-let ffmpegPath = require('ffmpeg-static');
+let ffmpegPath = process.env.M3U8_FFMPEG || require('ffmpeg-static');
 const contextMenu = require('electron-context-menu');
 const Aria2 = require('aria2');
 const forever = require('forever-monitor');
 const { HttpProxyAgent, HttpsProxyAgent } = require('hpagent');
 const url = require('url');
 const GA4 = require('./GA4');
+const taskState = require('./lib/task-state');
+const updateCheck = require('./lib/update-check');
 
 contextMenu({ showCopyImage: false, showCopyImageAddress: false, showInspectElement: false, showServices: false });
 
@@ -38,7 +47,7 @@ let AppTitle = 'M3U8-Downloader'
 let firstHide = true;
 
 var configVideos = [];
-let globalCond = {};
+const registry = taskState.createRunRegistry();
 const globalConfigDir = app.getPath('userData');
 const globalConfigPath = path.join(globalConfigDir, 'config.json');
 const globalConfigVideoPath = path.join(globalConfigDir, 'config_videos.json');
@@ -152,7 +161,7 @@ function createWindow() {
   mainWindow.setMenu(null)
   // 加载index.html文件
   mainWindow.loadFile(path.join(__dirname, 'start.html'));
-  isDev && mainWindow.openDevTools();
+  isDev && !process.env.M3U8_E2E && mainWindow.openDevTools();
   // 当 window 被关闭，这个事件会被触发。
   mainWindow.on('closed', () => {
     // 取消引用 window 对象，如果你的应用支持多窗口的话，
@@ -198,41 +207,61 @@ function createPlayerWindow(src) {
   playerWindow.loadFile(path.join(__dirname, 'player.html'), { search: "src=" + src });
 }
 
-// 9999.9999.9999 > 1.1.1 最高支持4位版本对比。  1.2.1 > 1.2.0   1.3 > 1.2.9999
-function version2float(v) {
-  let va = v.split('.');
-  if (va) {
-    let result = 0;
-    let base = 10000000.0;
-    va.forEach(vf => {
-      result = result + base * vf;
-      base = base / 10000.0;
-    });
-    return result;
+function notifyTask(channel, video) {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send(channel, video);
+    }
+  } catch (error) {
+    logger.error(error);
   }
-  return 0;
+}
+
+function persistVideos() {
+  try {
+    fs.writeFileSync(globalConfigVideoPath, JSON.stringify(configVideos));
+  } catch (error) {
+    logger.error(error);
+  }
+}
+
+function findVideo(id) {
+  let best = null;
+  let bestRank = -1;
+  const remove = [];
+  configVideos.forEach(video => {
+    if (video.id != id) return;
+    const rank = taskState.videoRank(video);
+    if (!best || rank >= bestRank) {
+      if (best) remove.push(best);
+      best = video;
+      bestRank = rank;
+    } else {
+      remove.push(video);
+    }
+  });
+  if (remove.length) {
+    configVideos = configVideos.filter(video => remove.indexOf(video) < 0);
+  }
+  return best;
 }
 
 async function checkUpdate() {
-  //const { body } =await got("https://raw.githubusercontent.com/HeiSir2014/M3U8-Downloader/master/package.json").catch(logger.error);
-
-  const { body } = await got("https://tools.heisir.cn/HLSDownload/package.json", {
-    https: {
-      rejectUnauthorized: false
-    }
-  }).catch(logger.error);
-  if (body != '') {
-    try {
-      let _package = JSON.parse(body);
-      if (version2float(_package.version) > version2float(package_self.version)) {
-        if (dialog.showMessageBoxSync(mainWindow, { type: 'question', buttons: ["Yes", "No"], message: `检测到新版本(${_package.version})，是否要打开升级页面，下载最新版` }) == 0) {
-          shell.openExternal("https://tools.heisir.cn/HLSDownload/download.html");
-          return;
-        }
+  try {
+    const remote = await updateCheck.fetchLatestPackage(got, null, {
+      timeout: { socket: 10000, request: 10000, response: 10000 },
+      retry: 0,
+      https: {
+        rejectUnauthorized: false
       }
-    } catch (error) {
-      logger.error(error);
+    });
+    if (!remote || !updateCheck.isNewerVersion(remote.version, package_self.version)) return;
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (dialog.showMessageBoxSync(mainWindow, { type: 'question', buttons: ["Yes", "No"], message: `检测到新版本(${remote.version})，是否要打开升级页面，下载最新版` }) == 0) {
+      shell.openExternal("https://tools.heisir.cn/HLSDownload/download.html");
     }
+  } catch (error) {
+    // 更新地址不可达或返回的不是 package.json 时保持安静，避免每 10 分钟刷一条 error。
   }
 }
 app.on('ready', () => {
@@ -276,9 +305,33 @@ app.on('ready', () => {
   ]);
   tray.setContextMenu(contextMenu);
   try {
-    configVideos = JSON.parse(fs.readFileSync(globalConfigVideoPath));
+    const loaded = JSON.parse(fs.readFileSync(globalConfigVideoPath));
+    const normalized = taskState.normalizeVideoList(loaded);
+    configVideos = normalized.videos;
+    let dirty = normalized.changed;
+    configVideos.forEach(video => {
+      registry.initIdle(video.id);
+      if (video.isLiving || video.state === 'completed' || !video.dir || !video.segment_total) return;
+      try {
+        const plan = taskState.inspectSegments(video.dir, video.segment_total, fs);
+        if (video.segment_downloaded !== plan.downloaded) {
+          video.segment_downloaded = plan.downloaded;
+          dirty = true;
+        }
+        if (video.state === 'stopped') {
+          const nextStatus = taskState.stoppedStatus(video);
+          if (video.status !== nextStatus) {
+            video.status = nextStatus;
+            dirty = true;
+          }
+        }
+      } catch (error) {
+        logger.error(error);
+      }
+    });
+    if (dirty) persistVideos();
   } catch (error) {
-    logger.error(error);
+    if (!error || error.code !== 'ENOENT') logger.error(error);
   }
 
   globalConfigSaveVideoDir = nconf.get('SaveVideoDir');
@@ -442,10 +495,10 @@ ipcMain.on('open-log-dir', function (event, arg) {
 
 ipcMain.on('task-clear', async function (event, object) {
   configVideos.forEach((video) => {
-    globalCond[video.id] = false;
+    registry.stop(video.id);
   })
   configVideos = [];
-  fs.writeFileSync(globalConfigVideoPath, JSON.stringify(configVideos));
+  persistVideos();
 });
 
 ipcMain.on('task-add', async function (event, object) {
@@ -486,11 +539,16 @@ ipcMain.on('task-add', async function (event, object) {
   else {
     for (let index = 0; index < 3; index++) {
       logger.info(`got ${hlsSrc} index:${index}`);
-      let response = await got(hlsSrc, {
-        headers: _headers, timeout: httpTimeout, agent: proxy_agent, https: {
-          rejectUnauthorized: false
-        }
-      }).catch(logger.error);
+      let response = null;
+      try {
+        response = await got(hlsSrc, {
+          headers: _headers, timeout: httpTimeout, agent: proxy_agent, https: {
+            rejectUnauthorized: false
+          }
+        });
+      } catch (error) {
+        logger.error(error);
+      }
       {
         if (response && response.body != null
           && response.body != '') {
@@ -613,20 +671,22 @@ class QueueObject {
     this.id = 0;
     this.idx = 0;
     this.dir = '';
-    this.then = this.catch = null;
+    this.then = this.catch = this.fail = null;
+    this.isActive = null;
     this.retry = 0;
+  }
+  taskActive() {
+    return typeof this.isActive !== 'function' || this.isActive();
   }
   async callback(_callback) {
     try {
+      if (!this.taskActive()) return;
       this.retry = this.retry + 1;
       if (this.retry > 10) {
         this.catch && this.catch();
         return;
       }
-      if (!globalCond[this.id]) {
-        logger.debug(`globalCond[this.id] is not exsited.`);
-        return;
-      }
+      if (!this.taskActive()) return;
 
       let partent_uri = this.url.replace(/([^\/]*\?.*$)|([^\/]*$)/g, '');
       let segment = this.segment;
@@ -655,8 +715,7 @@ class QueueObject {
             uri_ts = path.join(fileDir, me[0].replace(/\?$/, ''));
           }
           if (!fs.existsSync(uri_ts)) {
-            globalCond[this.id] = false;
-            this.catch && this.catch();
+            this.fail && this.fail('下载失败，请检查链接有效性');
             return;
           }
         }
@@ -674,6 +733,7 @@ class QueueObject {
 
       //检测文件是否存在
       for (let index = 0; index < 3 && !fs.existsSync(filpath); index++) {
+        if (!this.taskActive()) break;
         // 下载的时候使用.dl后缀的文件名，下载完成后重命名
         let that = this;
 
@@ -726,8 +786,7 @@ class QueueObject {
                   key_uri_ = path.join(fileDir, me[1]);
                 }
                 if (!fs.existsSync(key_uri_)) {
-                  globalCond[this.id] = false;
-                  this.catch && this.catch();
+                  this.fail && this.fail('下载失败，请检查链接有效性');
                   return;
                 }
               }
@@ -746,8 +805,7 @@ class QueueObject {
                 fs.copyFileSync(key_uri, aes_path);
               }
               else {
-                globalCond[this.id] = false;
-                this.catch && this.catch();
+                this.fail && this.fail('下载失败，请检查链接有效性');
                 return;
               }
             }
@@ -784,7 +842,7 @@ class QueueObject {
               if (fs.existsSync(filpath_dl))
                 fs.unlinkSync(filpath_dl);
 
-              that.then && that.then();
+              if (that.taskActive()) that.then && that.then();
             } catch (error) {
               logger.error(error)
               if (fs.existsSync(filpath_dl))
@@ -798,6 +856,7 @@ class QueueObject {
           break;
         }
       }
+      if (!this.taskActive()) return;
       if (fs.existsSync(filpath)) {
         this.then && this.then();
       }
@@ -819,49 +878,110 @@ function queue_callback(that, callback) {
 }
 
 async function startDownload(object, iidx) {
-  let id = !object.id ? (iidx != null ? (new Date().getTime() + iidx) : new Date().getTime()) : object.id;
-  let headers = object.headers;
-  let url_prefix = object.url_prefix;
-  let taskName = object.taskName;
-  let myKeyIV = object.myKeyIV;
-  let url_src = object.url;
-  let taskIsDelTs = object.taskIsDelTs;
-  if (!taskName) {
-    taskName = `${id}`;
-  }
-  let dir = path.join(app.getAppPath().replace(/resources\\app.asar$/g, ""), 'download/' + taskName.replace(/["“”，\.。\|\/\\ \*:;\?<>]/g, ""));
-  if (globalConfigSaveVideoDir) {
-    dir = path.join(globalConfigSaveVideoDir, taskName.replace(/["“”，\.。\|\/\\ \*:;\?<>]/g, ""))
-  }
+  let id = object && object.id ? object.id : (iidx != null ? (new Date().getTime() + iidx) : new Date().getTime());
+  const run = registry.begin(id);
+  let video = null;
+  const failDownload = (status) => {
+    if (!video || !run.isActive()) return;
+    video.success = false;
+    video.state = 'failed';
+    video.status = status || '下载失败，请检查链接有效性';
+    registry.deactivate(id);
+    notifyTask('task-notify-end', video);
+    persistVideos();
+  };
+  try {
+    await run.prev;
+    if (!run.isActive()) return;
 
-  logger.info(dir);
+    let headers = object.headers;
+    let url_prefix = object.url_prefix;
+    let taskName = object.taskName;
+    let myKeyIV = object.myKeyIV;
+    let url_src = object.url;
+    let taskIsDelTs = object.taskIsDelTs;
+    if (!taskName) {
+      taskName = `${id}`;
+    }
+    let dir = path.join(app.getAppPath().replace(/resources\\app.asar$/g, ""), 'download/' + taskName.replace(/["“”，\.。\|\/\\ \*:;\?<>]/g, ""));
+    if (globalConfigSaveVideoDir) {
+      dir = path.join(globalConfigSaveVideoDir, taskName.replace(/["“”，\.。\|\/\\ \*:;\?<>]/g, ""))
+    }
 
-  GA4.sendEvent('download', { time: dateFormat(new Date(), "yyyy-mm-dd HH:MM:ss") });
+    video = findVideo(id);
+    const created = !video;
+    if (!video) {
+      video = {
+        id: id,
+        url: url_src,
+        url_prefix: url_prefix,
+        dir: dir,
+        segment_total: 0,
+        segment_downloaded: 0,
+        time: dateFormat(new Date(), "yyyy-mm-dd HH:MM:ss"),
+        status: '初始化...',
+        state: 'downloading',
+        isLiving: false,
+        headers: headers,
+        taskName: taskName,
+        myKeyIV: myKeyIV,
+        taskIsDelTs: taskIsDelTs,
+        success: true,
+        videopath: ''
+      };
+      configVideos.unshift(video);
+    } else {
+      dir = video.dir || dir;
+      video.dir = dir;
+      video.state = 'downloading';
+      video.success = true;
+      video.isLiving = false;
+      video.status = '初始化...';
+      if (!video.taskName) video.taskName = taskName;
+      if (headers) video.headers = headers;
+      if (url_prefix) video.url_prefix = url_prefix;
+      if (myKeyIV) video.myKeyIV = myKeyIV;
+      if (typeof taskIsDelTs === 'boolean') video.taskIsDelTs = taskIsDelTs;
+      taskName = video.taskName || taskName;
+      headers = video.headers || headers;
+      url_prefix = video.url_prefix || url_prefix;
+      myKeyIV = video.myKeyIV || myKeyIV;
+      if (video.url) url_src = video.url;
+    }
 
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
+    logger.info(dir);
+    logger.info(`task-run-begin ${id} gen=${run.gen}`);
+    GA4.sendEvent('download', { time: dateFormat(new Date(), "yyyy-mm-dd HH:MM:ss") });
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    persistVideos();
+    notifyTask(created ? 'task-notify-create' : 'task-notify-update', video);
+    if (!run.isActive()) return;
 
-  let parser = new Parser();
-  if (/^file:\/\/\//g.test(url_src)) {
-    parser.push(fs.readFileSync(url_src.replace(/^file:\/\/\//, '')));
-    parser.end();
-  }
-  else {
-    for (let index = 0; index < 3; index++) {
-      let response = await got(url_src, {
-        headers: headers, timeout: httpTimeout, agent: proxy_agent, https: {
-          rejectUnauthorized: false
+    let parser = new Parser();
+    if (/^file:\/\/\//g.test(url_src)) {
+      parser.push(fs.readFileSync(url_src.replace(/^file:\/\/\//, '')));
+      parser.end();
+    }
+    else {
+      for (let index = 0; index < 3 && run.isActive(); index++) {
+        let response = null;
+        try {
+          response = await got(url_src, {
+            headers: headers, timeout: httpTimeout, agent: proxy_agent, https: {
+              rejectUnauthorized: false
+            }
+          });
+        } catch (error) {
+          logger.error(error);
         }
-      }).catch(logger.error);
-      {
-        if (response && response.body != null
-          && response.body != '') {
+        if (!run.isActive()) return;
+        if (response && response.body != null && response.body != '') {
           parser.push(response.body);
           parser.end();
-
-          if (!parser.manifest.segments || !parser.manifest.segments.length
-            && parser.manifest.playlists && parser.manifest.playlists.length && parser.manifest.playlists.length >= 1) {
+          if ((!parser.manifest.segments || !parser.manifest.segments.length)
+            && parser.manifest.playlists && parser.manifest.playlists.length >= 1) {
             url_src = url.resolve(url_src, parser.manifest.playlists[0].uri);
             logger.info(`redirect ${parser.manifest.playlists[0].uri} to ${url_src} index:${index}`);
             index = 0;
@@ -872,152 +992,204 @@ async function startDownload(object, iidx) {
         }
       }
     }
-  }
+    if (!run.isActive()) return;
 
+    let segments = (parser.manifest && parser.manifest.segments) || [];
+    let count_seg = segments.length;
+    if (!count_seg) {
+      failDownload('下载失败，请检查链接有效性');
+      return;
+    }
+    video.url = url_src;
+    video.segment_total = count_seg;
 
-  //并发 2 个线程下载
-  var tsQueues = async.queue(queue_callback, 10);
-
-  let count_seg = parser.manifest.segments.length;
-  let count_downloaded = 0;
-  var video = {
-    id: id,
-    url: url_src,
-    url_prefix: url_prefix,
-    dir: dir,
-    segment_total: count_seg,
-    segment_downloaded: count_downloaded,
-    time: dateFormat(new Date(), "yyyy-mm-dd HH:MM:ss"),
-    status: '初始化...',
-    isLiving: false,
-    headers: headers,
-    taskName: taskName,
-    myKeyIV: myKeyIV,
-    taskIsDelTs: taskIsDelTs,
-    success: true,
-    videopath: ''
-  };
-
-  configVideos.splice(0, 0, video);
-  fs.writeFileSync(globalConfigVideoPath, JSON.stringify(configVideos));
-
-  if (!object.id) {
-    mainWindow && mainWindow.webContents.send('task-notify-create', video);
-  }
-  globalCond[id] = true;
-  let segments = parser.manifest.segments;
-  for (let iSeg = 0; iSeg < segments.length; iSeg++) {
-    let qo = new QueueObject();
-    qo.dir = dir;
-    qo.idx = iSeg;
-    qo.id = id;
-    qo.url = url_src;
-    qo.url_prefix = url_prefix;
-    qo.headers = headers;
-    qo.myKeyIV = myKeyIV;
-    qo.segment = segments[iSeg];
-    qo.then = function () {
-      count_downloaded = count_downloaded + 1
-      video.segment_downloaded = count_downloaded;
-      video.status = `下载中...${count_downloaded}/${count_seg}`
-      if (video.success) {
-        mainWindow.webContents.send('task-notify-update', video);
+    for (let iSeg = 0; iSeg < count_seg; iSeg++) {
+      const existing = path.join(dir, taskState.segmentFileName(iSeg));
+      if (fs.existsSync(existing) && fs.statSync(existing).size <= 0) {
+        try { fs.unlinkSync(existing); } catch (error) { logger.error(error); }
       }
-    };
-    qo.catch = function () {
-      if (this.retry < 10) {
-        tsQueues.push(this);
+    }
+    const plan = taskState.inspectSegments(dir, count_seg, fs);
+    let count_downloaded = plan.downloaded;
+    video.segment_downloaded = count_downloaded;
+    video.status = count_downloaded > 0 ? `下载中...${count_downloaded}/${count_seg}` : '初始化...';
+    video.state = 'downloading';
+    notifyTask('task-notify-update', video);
+
+    const queueFinished = async () => {
+      if (!run.isActive() || !video.success) return;
+      logger.info('download success');
+      video.state = 'merging';
+      video.status = "已完成，合并中...";
+      notifyTask('task-notify-end', video);
+      let fileSegments = [];
+      for (let iSeg = 0; iSeg < segments.length; iSeg++) {
+        let filpath = path.join(dir, taskState.segmentFileName(iSeg));
+        if (fs.existsSync(filpath)) {
+          fileSegments.push(filpath);
+        }
+      }
+      if (!fileSegments.length) {
+        failDownload('下载失败，请检查链接有效性');
+        logger.error(`[${url_src}] 下载失败，请检查链接有效性`);
+        return;
+      }
+      const safeName = taskName.replace(/["“”，\.。\|\/\\ \*:;\?<>]/g, "");
+      let outPathMP4 = path.join(dir, safeName + '.mp4');
+      let outPathMP4_ = path.join(globalConfigSaveVideoDir, safeName + '.mp4');
+      if (fs.existsSync(ffmpegPath)) {
+        await new Promise((resolve) => {
+          let settled = false;
+          let timer = null;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve();
+          };
+          timer = setTimeout(() => {
+            logger.error('merge timeout');
+            if (video.state === 'merging') {
+              video.success = false;
+              video.state = 'failed';
+              video.status = '合并出错，请尝试手动合并';
+              notifyTask('task-notify-end', video);
+              persistVideos();
+            }
+            done();
+          }, 300000);
+          let ffmpegInputStream = new FFmpegStreamReadable(null);
+          new ffmpeg(ffmpegInputStream)
+            .setFfmpegPath(ffmpegPath)
+            .videoCodec('copy')
+            .audioCodec('copy')
+            .format('mp4')
+            .save(outPathMP4)
+            .on('error', (error) => {
+              logger.error(error)
+              video.videopath = "";
+              video.success = false;
+              video.state = 'failed';
+              video.status = "合并出错，请尝试手动合并";
+              notifyTask('task-notify-end', video);
+              persistVideos();
+              done();
+            })
+            .on('end', function () {
+              try {
+                if (video.state === 'failed' || video.state === 'stopped') return;
+                logger.info(`${outPathMP4} merge finished.`)
+                video.videopath = "";
+                fs.existsSync(outPathMP4) && (fs.renameSync(outPathMP4, outPathMP4_), video.videopath = outPathMP4_);
+                video.state = 'completed';
+                video.status = "已完成"
+                notifyTask('task-notify-end', video);
+                if (video.taskIsDelTs) {
+                  try {
+                    let index_path = path.join(dir, 'index.txt');
+                    fs.existsSync(index_path) && fs.unlinkSync(index_path);
+                    fileSegments.forEach(item => fs.existsSync(item) && fs.unlinkSync(item));
+                    fs.rmdirSync(dir);
+                  } catch (error) {
+                    logger.error(error);
+                  }
+                }
+                persistVideos();
+              } finally {
+                done();
+              }
+            })
+            .on('progress', (info) => {
+              logger.info(JSON.stringify(info));
+            });
+
+          (async () => {
+            try {
+              for (let i = 0; i < fileSegments.length; i++) {
+                if (!run.isActive()) break;
+                let percent = Number.parseInt((i + 1) * 100 / fileSegments.length);
+                video.state = 'merging';
+                video.status = `合并中[${percent}%]`;
+                notifyTask('task-notify-end', video);
+                let filePath = fileSegments[i];
+                fs.existsSync(filePath) && ffmpegInputStream.push(fs.readFileSync(filePath));
+                while (ffmpegInputStream._readableState.length > 0) {
+                  await sleep(100);
+                }
+                console.log("push " + percent);
+              }
+              console.log("push(null) end");
+              ffmpegInputStream.push(null);
+            } catch (error) {
+              logger.error(error);
+              done();
+            }
+          })();
+        });
       }
       else {
-        globalCond[id] = false;
-        video.success = false;
-
-        logger.info(`URL:${video.url} | ${this.segment.uri} download failed`);
-        video.status = "多次尝试，下载片段失败";
-        mainWindow.webContents.send('task-notify-end', video);
-
-        fs.writeFileSync(globalConfigVideoPath, JSON.stringify(configVideos));
+        video.videopath = outPathMP4;
+        video.state = 'completed';
+        video.status = "已完成，未发现本地FFMPEG，不进行合成。"
+        notifyTask('task-notify-end', video);
+        persistVideos();
       }
-    }
-    tsQueues.push(qo);
-  }
-  tsQueues.drain(async () => {
-    if (!video.success) {
+    };
+
+    if (!plan.pending.length) {
+      await queueFinished();
       return;
     }
 
-    logger.info('download success');
-    video.status = "已完成，合并中...";
-    mainWindow.webContents.send('task-notify-end', video);
-    let fileSegments = [];
-    for (let iSeg = 0; iSeg < segments.length; iSeg++) {
-      let filpath = path.join(dir, `${((iSeg + 1) + '').padStart(6, '0')}.ts`);
-      if (fs.existsSync(filpath)) {
-        fileSegments.push(filpath);
-      }
-    }
-    if (!fileSegments.length) {
-      video.status = "下载失败，请检查链接有效性";
-      mainWindow.webContents.send('task-notify-end', video);
-      logger.error(`[${url_src}] 下载失败，请检查链接有效性`);
-      return;
-    }
-    let outPathMP4 = path.join(dir, taskName.replace(/["“”，\.。\|\/\\ \*:;\?<>]/g, "") + '.mp4');
-    let outPathMP4_ = path.join(globalConfigSaveVideoDir, taskName.replace(/["“”，\.。\|\/\\ \*:;\?<>]/g, "") + '.mp4');
-    if (fs.existsSync(ffmpegPath)) {
-      let ffmpegInputStream = new FFmpegStreamReadable(null);
-      new ffmpeg(ffmpegInputStream)
-        .setFfmpegPath(ffmpegPath)
-        .videoCodec('copy')
-        .audioCodec('copy')
-        .format('mp4')
-        .save(outPathMP4)
-        .on('error', (error) => {
-          logger.error(error)
-          video.videopath = "";
-          video.status = "合并出错，请尝试手动合并";
-          mainWindow.webContents.send('task-notify-end', video);
-
-          fs.writeFileSync(globalConfigVideoPath, JSON.stringify(configVideos));
-        })
-        .on('end', function () {
-          logger.info(`${outPathMP4} merge finished.`)
-          video.videopath = "";
-          fs.existsSync(outPathMP4) && (fs.renameSync(outPathMP4, outPathMP4_), video.videopath = outPathMP4_);
-          video.status = "已完成"
-          mainWindow.webContents.send('task-notify-end', video);
-          if (video.taskIsDelTs) {
-            let index_path = path.join(dir, 'index.txt');
-            fs.existsSync(index_path) && fs.unlinkSync(index_path);
-            fileSegments.forEach(item => fs.existsSync(item) && fs.unlinkSync(item));
-            fs.rmdirSync(dir);
+    await new Promise((resolve) => {
+      var tsQueues = async.queue(queue_callback, 10);
+      tsQueues.pause();
+      tsQueues.drain(() => {
+        queueFinished().catch((error) => {
+          logger.error(error);
+          failDownload('下载失败，请检查链接有效性');
+        }).then(resolve, resolve);
+      });
+      plan.pending.forEach((iSeg) => {
+        let qo = new QueueObject();
+        qo.dir = dir;
+        qo.idx = iSeg;
+        qo.id = id;
+        qo.url = url_src;
+        qo.url_prefix = url_prefix;
+        qo.headers = headers;
+        qo.myKeyIV = myKeyIV;
+        qo.segment = segments[iSeg];
+        qo.isActive = () => run.isActive();
+        qo.fail = failDownload;
+        qo.then = function () {
+          if (!run.isActive() || video.success === false) return;
+          count_downloaded = count_downloaded + 1
+          video.segment_downloaded = count_downloaded;
+          video.state = 'downloading';
+          video.status = `下载中...${count_downloaded}/${count_seg}`
+          notifyTask('task-notify-update', video);
+        };
+        qo.catch = function () {
+          if (!run.isActive()) return;
+          if (this.retry < 10) {
+            tsQueues.push(this);
           }
-          fs.writeFileSync(globalConfigVideoPath, JSON.stringify(configVideos));
-        })
-        .on('progress', (info) => {
-          logger.info(JSON.stringify(info));
-        });
-
-      for (let i = 0; i < fileSegments.length; i++) {
-        let percent = Number.parseInt((i + 1) * 100 / fileSegments.length);
-        video.status = `合并中[${percent}%]`;
-        mainWindow.webContents.send('task-notify-end', video);
-        let filePath = fileSegments[i];
-        fs.existsSync(filePath) && ffmpegInputStream.push(fs.readFileSync(filePath));
-        while (ffmpegInputStream._readableState.length > 0) {
-          await sleep(100);
+          else {
+            logger.info(`URL:${video.url} | ${this.segment.uri} download failed`);
+            failDownload("多次尝试，下载片段失败");
+          }
         }
-        console.log("push " + percent);
-      }
-      console.log("push(null) end");
-      ffmpegInputStream.push(null);
-    }
-    else {
-      video.videopath = outPathMP4;
-      video.status = "已完成，未发现本地FFMPEG，不进行合成。"
-      mainWindow.webContents.send('task-notify-end', video);
-    }
-  });
+        tsQueues.push(qo);
+      });
+      tsQueues.resume();
+    });
+  } catch (error) {
+    logger.error(error);
+    failDownload('下载失败，请检查链接有效性');
+  } finally {
+    run.finish();
+  }
 }
 
 function sleep(ms) {
@@ -1032,206 +1204,289 @@ class FFmpegStreamReadable extends Readable {
 }
 
 async function startDownloadLive(object) {
-
-  let id = !object.id ? new Date().getTime() : object.id;
-  let headers = object.headers;
-  let taskName = object.taskName;
-  let myKeyIV = object.myKeyIV;
-  let url = object.url;
-  if (!taskName) {
-    taskName = `${id}`;
-  }
-  let dir = path.join(app.getAppPath().replace(/resources\\app.asar$/g, ""), 'download/' + taskName.replace(/["“”，\.。\|\/\\ \*:;\?<>]/g, ""));
-  if (globalConfigSaveVideoDir) {
-    dir = path.join(globalConfigSaveVideoDir, taskName.replace(/["“”，\.。\|\/\\ \*:;\?<>]/g, ""))
-  }
-  logger.info(dir);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-
-  let count_downloaded = 0;
-  let count_seg = 100;
-  var video = {
-    id: id,
-    url: url,
-    dir: dir,
-    segment_total: count_seg,
-    segment_downloaded: count_downloaded,
-    time: dateFormat(new Date(), "yyyy-mm-dd HH:MM:ss"),
-    status: '初始化...',
-    isLiving: true,
-    myKeyIV: myKeyIV,
-    taskName: taskName,
-    headers: headers,
-    videopath: ''
-  };
-
-  configVideos.splice(0, 0, video);
-  fs.writeFileSync(globalConfigVideoPath, JSON.stringify(configVideos));
-
-  if (!object.id) {
-    mainWindow.webContents.send('task-notify-create', video);
-  }
-
-  let partent_uri = url.replace(/([^\/]*\?.*$)|([^\/]*$)/g, '');
-  let segmentSet = new Set();
+  let id = object && object.id ? object.id : new Date().getTime();
+  const run = registry.begin(id);
+  let video = null;
   let ffmpegInputStream = null;
-  let ffmpegObj = null;
-  globalCond[id] = true;
-  while (globalCond[id]) {
-
-    try {
-      const response = await got(url, {
-        headers: headers, timeout: httpTimeout, agent: proxy_agent, https: {
-          rejectUnauthorized: false
-        }
-      }).catch(logger.error);
-      if (response == null || response.body == null || response.body == '') {
-        break;
+  let notifyLiveClosed = () => { };
+  const closeLiveFfmpeg = () => {
+    if (!ffmpegInputStream) return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(resolve, 120000);
+      notifyLiveClosed = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      try {
+        ffmpegInputStream.push(null);
+      } catch (error) {
+        logger.info(error);
+        clearTimeout(timer);
+        resolve();
       }
-      let parser = new Parser();
-      parser.push(response.body);
-      parser.end();
+    });
+  };
+  try {
+    await run.prev;
+    if (!run.isActive()) return;
 
-      let count_seg = parser.manifest.segments.length;
-      let segments = parser.manifest.segments;
-      logger.info(`解析到 ${count_seg} 片段`)
-      if (count_seg > 0) {
-        //开始下载片段的时间，下载完毕后，需要计算下次请求的时间
-        let _startTime = new Date();
-        let _videoDuration = 0;
-        for (let iSeg = 0; iSeg < segments.length; iSeg++) {
-          let segment = segments[iSeg];
-          if (segmentSet.has(segment.uri)) {
-            continue;
-          }
-          if (!globalCond[id]) {
-            break;
-          }
-          _videoDuration = _videoDuration + segment.duration * 1000;
-          let uri_ts = '';
-          if (/^http.*/.test(segment.uri)) {
-            uri_ts = segment.uri;
-          }
-          else if (/^\/.*/.test(segment.uri)) {
-            let mes = url.match(/^https?:\/\/[^/]*/);
-            if (mes && mes.length >= 1) {
-              uri_ts = mes[0] + segment.uri;
+    let headers = object.headers;
+    let taskName = object.taskName;
+    let myKeyIV = object.myKeyIV;
+    let mediaUrl = object.url;
+    if (!taskName) {
+      taskName = `${id}`;
+    }
+    let dir = path.join(app.getAppPath().replace(/resources\\app.asar$/g, ""), 'download/' + taskName.replace(/["“”，\.。\|\/\\ \*:;\?<>]/g, ""));
+    if (globalConfigSaveVideoDir) {
+      dir = path.join(globalConfigSaveVideoDir, taskName.replace(/["“”，\.。\|\/\\ \*:;\?<>]/g, ""))
+    }
+
+    video = findVideo(id);
+    const created = !video;
+    if (!video) {
+      video = {
+        id: id,
+        url: mediaUrl,
+        dir: dir,
+        segment_total: 100,
+        segment_downloaded: 0,
+        time: dateFormat(new Date(), "yyyy-mm-dd HH:MM:ss"),
+        status: '初始化...',
+        state: 'downloading',
+        isLiving: true,
+        myKeyIV: myKeyIV,
+        taskName: taskName,
+        headers: headers,
+        success: true,
+        videopath: ''
+      };
+      configVideos.unshift(video);
+    } else {
+      dir = video.dir || dir;
+      video.dir = dir;
+      video.url = video.url || mediaUrl;
+      video.state = 'downloading';
+      video.success = true;
+      video.isLiving = true;
+      video.status = '初始化...';
+      if (!video.taskName) video.taskName = taskName;
+      if (headers) video.headers = headers;
+      if (myKeyIV) video.myKeyIV = myKeyIV;
+      taskName = video.taskName || taskName;
+      headers = video.headers || headers;
+      mediaUrl = video.url || mediaUrl;
+    }
+    if (!video.segment_total) video.segment_total = 100;
+
+    logger.info(dir);
+    logger.info(`task-run-begin ${id} gen=${run.gen}`);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    persistVideos();
+    notifyTask(created ? 'task-notify-create' : 'task-notify-update', video);
+    if (!run.isActive()) return;
+
+    let count_downloaded = video.segment_downloaded || 0;
+    let partent_uri = mediaUrl.replace(/([^\/]*\?.*$)|([^\/]*$)/g, '');
+    let segmentSet = new Set();
+    let ffmpegObj = null;
+
+    while (run.isActive()) {
+      try {
+        let response = null;
+        try {
+          response = await got(mediaUrl, {
+            headers: headers, timeout: httpTimeout, agent: proxy_agent, https: {
+              rejectUnauthorized: false
+            }
+          });
+        } catch (error) {
+          logger.error(error);
+        }
+        if (!run.isActive()) break;
+        if (response == null || response.body == null || response.body == '') {
+          break;
+        }
+        let parser = new Parser();
+        parser.push(response.body);
+        parser.end();
+
+        let count_seg = parser.manifest.segments.length;
+        let segments = parser.manifest.segments;
+        logger.info(`解析到 ${count_seg} 片段`)
+        if (count_seg > 0) {
+          //开始下载片段的时间，下载完毕后，需要计算下次请求的时间
+          let _startTime = new Date();
+          let _videoDuration = 0;
+          for (let iSeg = 0; iSeg < segments.length; iSeg++) {
+            let segment = segments[iSeg];
+            if (segmentSet.has(segment.uri)) {
+              continue;
+            }
+            if (!run.isActive()) {
+              break;
+            }
+            _videoDuration = _videoDuration + segment.duration * 1000;
+            let uri_ts = '';
+            if (/^http.*/.test(segment.uri)) {
+              uri_ts = segment.uri;
+            }
+            else if (/^\/.*/.test(segment.uri)) {
+              let mes = mediaUrl.match(/^https?:\/\/[^/]*/);
+              if (mes && mes.length >= 1) {
+                uri_ts = mes[0] + segment.uri;
+              }
+              else {
+                uri_ts = partent_uri + segment.uri;
+              }
             }
             else {
               uri_ts = partent_uri + segment.uri;
             }
-          }
-          else {
-            uri_ts = partent_uri + segment.uri;
-          }
 
-          let filename = `${((count_downloaded + 1) + '').padStart(6, '0')}.ts`;
-          let filpath = path.join(dir, filename);
-          let filpath_dl = path.join(dir, filename + ".dl");
+            let filename = `${((count_downloaded + 1) + '').padStart(6, '0')}.ts`;
+            let filpath = path.join(dir, filename);
+            let filpath_dl = path.join(dir, filename + ".dl");
 
-          for (let index = 0; index < 3; index++) {
-            if (!globalCond[id]) {
-              break;
-            }
-
-            //let tsStream = await got.get(uri_ts, {responseType:'buffer', timeout:httpTimeout ,headers:headers}).catch(logger.error).body();
-
-            await download(uri_ts, dir, { filename: filename + ".dl", timeout: httpTimeout, headers: headers, agent: proxy_agent }).catch((err) => {
-              logger.error(err)
-              if (fs.existsSync(filpath_dl)) {
-                fs.unlinkSync(filpath_dl);
+            for (let index = 0; index < 3; index++) {
+              if (!run.isActive()) {
+                break;
               }
-            });
-            if (fs.existsSync(filpath_dl)) {
-              let stat = fs.statSync(filpath_dl);
-              if (stat.size > 0) {
-                fs.renameSync(filpath_dl, filpath);
-              }
-              else {
-                fs.unlinkSync(filpath_dl);
-              }
-            }
-            if (fs.existsSync(filpath)) {
-              segmentSet.add(segment.uri);
-              if (ffmpegObj == null) {
-                let outPathMP4 = path.join(dir, id + '.mp4');
-                let newid = id;
-                //不要覆盖之前下载的直播内容
-                while (fs.existsSync(outPathMP4)) {
-                  outPathMP4 = path.join(dir, newid + '.mp4');
-                  newid = newid + 1;
+
+              await download(uri_ts, dir, { filename: filename + ".dl", timeout: httpTimeout, headers: headers, agent: proxy_agent }).catch((err) => {
+                logger.error(err)
+                if (fs.existsSync(filpath_dl)) {
+                  fs.unlinkSync(filpath_dl);
                 }
-                if (fs.existsSync(ffmpegPath)) {
-                  ffmpegInputStream = new FFmpegStreamReadable(null);
-
-                  ffmpegObj = new ffmpeg(ffmpegInputStream)
-                    .setFfmpegPath(ffmpegPath)
-                    .videoCodec('copy')
-                    .audioCodec('copy')
-                    .save(outPathMP4)
-                    .on('error', logger.info)
-                    .on('end', function () {
-                      video.videopath = outPathMP4;
-                      video.status = "已完成";
-                      mainWindow.webContents.send('task-notify-end', video);
-
-                      fs.writeFileSync(globalConfigVideoPath, JSON.stringify(configVideos));
-                    })
-                    .on('progress', logger.info);
+              });
+              if (!run.isActive()) break;
+              if (fs.existsSync(filpath_dl)) {
+                let stat = fs.statSync(filpath_dl);
+                if (stat.size > 0) {
+                  fs.renameSync(filpath_dl, filpath);
                 }
                 else {
-                  video.videopath = outPathMP4;
-                  video.status = "已完成，未发现本地FFMPEG，不进行合成。"
-                  mainWindow.webContents.send('task-notify-update', video);
+                  fs.unlinkSync(filpath_dl);
                 }
               }
+              if (fs.existsSync(filpath)) {
+                segmentSet.add(segment.uri);
+                if (ffmpegObj == null) {
+                  let outPathMP4 = path.join(dir, id + '.mp4');
+                  let newid = id;
+                  //不要覆盖之前下载的直播内容
+                  while (fs.existsSync(outPathMP4)) {
+                    outPathMP4 = path.join(dir, newid + '.mp4');
+                    newid = newid + 1;
+                  }
+                  if (fs.existsSync(ffmpegPath)) {
+                    ffmpegInputStream = new FFmpegStreamReadable(null);
 
-              if (ffmpegInputStream) {
-                ffmpegInputStream.push(fs.readFileSync(filpath));
-                fs.unlinkSync(filpath);
+                    ffmpegObj = new ffmpeg(ffmpegInputStream)
+                      .setFfmpegPath(ffmpegPath)
+                      .videoCodec('copy')
+                      .audioCodec('copy')
+                      .save(outPathMP4)
+                      .on('error', function (err) {
+                        logger.info(err);
+                        notifyLiveClosed();
+                      })
+                      .on('end', function () {
+                        try {
+                          if (run.isActive()) {
+                            video.videopath = outPathMP4;
+                            video.state = 'completed';
+                            video.status = "已完成";
+                            notifyTask('task-notify-end', video);
+                            persistVideos();
+                          } else if (!video.videopath && fs.existsSync(outPathMP4)) {
+                            video.videopath = outPathMP4;
+                            persistVideos();
+                          }
+                        } finally {
+                          notifyLiveClosed();
+                        }
+                      })
+                      .on('progress', logger.info);
+                  }
+                  else {
+                    video.videopath = outPathMP4;
+                    video.status = "已完成，未发现本地FFMPEG，不进行合成。"
+                    notifyTask('task-notify-update', video);
+                  }
+                }
+
+                if (ffmpegInputStream) {
+                  ffmpegInputStream.push(fs.readFileSync(filpath));
+                  fs.unlinkSync(filpath);
+                }
+
+                count_downloaded = count_downloaded + 1;
+                video.segment_downloaded = count_downloaded;
+                video.segment_total = Math.max(video.segment_total || 0, count_downloaded);
+                if (run.isActive()) {
+                  video.state = 'downloading';
+                  video.status = `直播中... [${count_downloaded}]`;
+                  notifyTask('task-notify-update', video);
+                }
+                break;
               }
-
-              //fs.appendFileSync(path.join(dir,'index.txt'),`file '${filpath}'\r\n`);
-              count_downloaded = count_downloaded + 1;
-              video.segment_downloaded = count_downloaded;
-              video.status = `直播中... [${count_downloaded}]`;
-              mainWindow.webContents.send('task-notify-update', video);
-              break;
+            }
+          }
+          if (run.isActive()) {
+            //使下次下载M3U8时间提前1秒钟。
+            _videoDuration = _videoDuration - 1000;
+            let _downloadTime = (new Date().getTime() - _startTime.getTime());
+            if (_downloadTime < _videoDuration) {
+              await sleep(_videoDuration - _downloadTime);
             }
           }
         }
-        if (globalCond[id]) {
-          //使下次下载M3U8时间提前1秒钟。
-          _videoDuration = _videoDuration - 1000;
-          let _downloadTime = (new Date().getTime() - _startTime.getTime());
-          if (_downloadTime < _videoDuration) {
-            await sleep(_videoDuration - _downloadTime);
-          }
+        else {
+          break;
         }
+        parser = null;
       }
-      else {
-        break;
+      catch (error) {
+        logger.info(error && error.response ? error.response.body : error);
+        if (!run.isActive()) break;
       }
-      parser = null;
     }
-    catch (error) {
-      logger.info(error.response.body);
-    }
-  }
-  if (ffmpegInputStream) {
-    ffmpegInputStream.push(null);
-  }
 
-  if (count_downloaded <= 0) {
-    video.videopath = '';
-    video.status = "已完成，下载失败"
-    mainWindow.webContents.send('task-notify-end', video);
-    return;
+    await closeLiveFfmpeg();
+    if (!run.isActive()) return;
+    if (count_downloaded <= 0) {
+      video.videopath = '';
+      video.success = false;
+      video.state = 'failed';
+      video.status = "已完成，下载失败";
+      notifyTask('task-notify-end', video);
+      persistVideos();
+      return;
+    }
+    if (video.state !== 'completed') {
+      video.state = 'completed';
+      if (!video.status || video.status.indexOf('直播中') === 0 || video.status === '初始化...') {
+        video.status = '已完成';
+      }
+      notifyTask('task-notify-end', video);
+      persistVideos();
+    }
+  } catch (error) {
+    logger.error(error);
+    if (video && run.isActive()) {
+      video.success = false;
+      video.state = 'failed';
+      video.status = '下载失败，请检查链接有效性';
+      notifyTask('task-notify-end', video);
+      persistVideos();
+    }
+  } finally {
+    run.finish();
   }
 }
-
 
 function formatTime(duration) {
   let sec = Math.floor(duration % 60).toLocaleString();
@@ -1248,6 +1503,7 @@ ipcMain.on('delvideo', function (event, id) {
   configVideos.forEach(Element => {
     if (Element.id == id) {
       try {
+        registry.stop(Element.id);
         if (false && fs.existsSync(Element.dir)) {
           var files = fs.readdirSync(Element.dir)
           files.forEach(e => {
@@ -1260,7 +1516,7 @@ ipcMain.on('delvideo', function (event, id) {
         var nIdx = configVideos.indexOf(Element);
         if (nIdx > -1) {
           configVideos.splice(nIdx, 1);
-          fs.writeFileSync(globalConfigVideoPath, JSON.stringify(configVideos));
+          persistVideos();
         }
         event.sender.send("delvideo-reply", Element);
       } catch (error) {
@@ -1294,23 +1550,38 @@ ipcMain.on('playvideo', function (event, arg) {
 ipcMain.on('StartOrStop', function (event, arg) {
   logger.info(arg);
 
-  let id = Number.parseInt(arg);
-  if (globalCond[id] == null) {
-    logger.info("不存在此任务")
+  let id = Number.parseInt(arg, 10);
+  if (!Number.isFinite(id)) {
+    logger.info("不存在此任务");
     return;
   }
-  globalCond[id] = !globalCond[id];
-  if (globalCond[id] == true) {
-    configVideos.forEach(Element => {
-      if (Element.id == id) {
-        if (Element.isLiving == true) {
-          startDownloadLive(Element);
-        }
-        else {
-          startDownload(Element);
-        }
-      }
-    });
+  let video = findVideo(id);
+  if (!video) {
+    logger.info("不存在此任务");
+    return;
+  }
+  if (video.state === 'completed' || video.state === 'merging') {
+    notifyTask('task-notify-update', video);
+    return;
+  }
+  if (registry.isRunning(id) || video.state === 'downloading') {
+    registry.stop(id);
+    video.state = 'stopped';
+    video.status = taskState.stoppedStatus(video);
+    persistVideos();
+    notifyTask('task-notify-update', video);
+    logger.info(`task-run-stop ${id}`);
+    return;
+  }
+  video.state = 'downloading';
+  video.success = true;
+  video.status = '初始化...';
+  notifyTask('task-notify-update', video);
+  if (video.isLiving == true) {
+    startDownloadLive(video);
+  }
+  else {
+    startDownload(video);
   }
 });
 
