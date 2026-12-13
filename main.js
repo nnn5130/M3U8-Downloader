@@ -33,6 +33,7 @@ const GA4 = require('./GA4');
 const taskState = require('./lib/task-state');
 const initSegment = require('./lib/init-segment');
 const updateCheck = require('./lib/update-check');
+const selfUpdate = require('./lib/self-update');
 const openFolder = require('./lib/open-folder');
 
 contextMenu({ showCopyImage: false, showCopyImageAddress: false, showInspectElement: false, showServices: false });
@@ -396,8 +397,122 @@ function findVideo(id) {
   return best;
 }
 
+const updateSession = { declinedVersion: null, busy: false };
+
+function windowsZipInstall() {
+  return selfUpdate.canReplaceInstall({
+    platform: process.platform,
+    packaged: app.isPackaged,
+    execPath: process.execPath
+  });
+}
+
+function githubRequestOptions(timeout, headers) {
+  const options = {
+    timeout: timeout,
+    retry: 0,
+    https: { rejectUnauthorized: false },
+    headers: headers
+  };
+  if (proxy_agent) options.agent = proxy_agent;
+  return options;
+}
+
 async function checkUpdate() {
   try {
+    // 已打包的 Windows zip 从本仓库的 GitHub Release 下载安装包并替换安装目录。
+    // 未打包、macOS、Linux 仍只打开仓库页面。正在运行的 exe 不能原地覆盖，替换在退出后进行。
+    if (windowsZipInstall()) {
+      const helperReady = path.join(os.tmpdir(), 'm3u8-update-ready-' + process.pid);
+      const helperCancel = path.join(os.tmpdir(), 'm3u8-update-cancel-' + process.pid);
+      try { fs.unlinkSync(helperReady); } catch (error) {}
+      try { fs.unlinkSync(helperCancel); } catch (error) {}
+      const outcome = await selfUpdate.offerWindowsZipUpdate({
+        localVersion: package_self.version,
+        installDir: path.dirname(process.execPath),
+        userDataDir: globalConfigDir,
+        exeName: path.basename(process.execPath),
+        got: got,
+        apiOptions: githubRequestOptions(
+          { socket: 10000, request: 10000, response: 10000 },
+          {
+            'user-agent': 'M3U8-Downloader/' + package_self.version,
+            accept: 'application/vnd.github+json'
+          }
+        ),
+        downloadOptions: githubRequestOptions(
+          { socket: 60000, request: 600000 },
+          {
+            'user-agent': 'M3U8-Downloader/' + package_self.version,
+            accept: 'application/octet-stream'
+          }
+        ),
+        fs: fs,
+        state: updateSession,
+        applyMode: 'helper',
+        pid: process.pid,
+        ask: (message) => {
+          if (!mainWindow || mainWindow.isDestroyed()) return null;
+          return dialog.showMessageBoxSync(mainWindow, {
+            type: 'question',
+            buttons: ['Yes', 'No'],
+            cancelId: 1,
+            defaultId: 1,
+            message: message
+          }) === 0;
+        },
+        notify: (message) => {
+          if (!mainWindow || mainWindow.isDestroyed()) return;
+          dialog.showMessageBoxSync(mainWindow, {
+            type: 'error',
+            buttons: ['OK'],
+            message: message
+          });
+        },
+        onProgress: (value) => {
+          try {
+            if (!mainWindow || mainWindow.isDestroyed()) return;
+            mainWindow.setProgressBar(value == null || value < 0 ? -1 : value);
+          } catch (error) {}
+        },
+        spawnHelper: (scriptPath) => selfUpdate.launchWindowsHelper(spawn, scriptPath)
+      });
+      if (outcome && outcome.action === 'exit') {
+        updateSession.busy = true;
+        try { if (aria2Server) aria2Server.stop(); } catch (error) {}
+        const started = Date.now();
+        const timer = setInterval(() => {
+          let ready = false;
+          try { ready = fs.existsSync(helperReady); } catch (error) { ready = false; }
+          if (!ready && Date.now() - started < 8000) return;
+          clearInterval(timer);
+          if (ready) {
+            try { fs.unlinkSync(helperReady); } catch (error) {}
+            app.exit(0);
+            return;
+          }
+          try { fs.writeFileSync(helperCancel, '1'); } catch (error) {}
+          try {
+            selfUpdate.recoverInstallDir({
+              installDir: path.dirname(process.execPath),
+              exeName: path.basename(process.execPath),
+              userDataDir: globalConfigDir,
+              fs: fs
+            });
+          } catch (error) {}
+          updateSession.busy = false;
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            dialog.showMessageBox(mainWindow, {
+              type: 'error',
+              buttons: ['OK'],
+              message: selfUpdate.failureMessage('helper')
+            });
+          }
+        }, 200);
+      }
+      return;
+    }
+
     const remote = await updateCheck.fetchLatestPackage(got, null, {
       timeout: { socket: 10000, request: 10000, response: 10000 },
       retry: 0,
@@ -411,7 +526,7 @@ async function checkUpdate() {
       shell.openExternal(updateCheck.REPO_PAGE_URL);
     }
   } catch (error) {
-    // 更新地址不可达或返回的不是 package.json 时保持安静，避免每 10 分钟刷一条 error。
+    // 更新地址不可达或返回的不是发布信息时保持安静，避免每 10 分钟刷一条 error。
   }
 }
 app.on('ready', () => {
@@ -505,6 +620,20 @@ app.on('ready', () => {
       proxy: config_proxy
     })
   } : null;
+
+  // 上次升级如果在换目录时中断，先把 .__old 里的程序搬回来。设置目录不在这里。
+  if (windowsZipInstall()) {
+    try {
+      selfUpdate.recoverInstallDir({
+        installDir: path.dirname(process.execPath),
+        exeName: path.basename(process.execPath),
+        userDataDir: globalConfigDir,
+        fs: fs
+      });
+    } catch (error) {
+      logger.error(error);
+    }
+  }
 
   //百度统计代码
   (async () => {
