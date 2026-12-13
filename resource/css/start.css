@@ -255,26 +255,72 @@ html,body,#app,#app section,#app section .main{
     position: absolute;
     left: 64px;
     bottom: 5px;
-    display:inline-block;
+    display: flex;
+    align-items: center;
+}
+
+.heisir .main .TaskList .item .name .name-label{
+    flex: none;
 }
 
 .heisir .main .TaskList .item .name .value{
-    position: absolute;
+    position: static;
     text-overflow: ellipsis !important;
-    width: 130px;
+    width: var(--name-width, 130px);
     white-space: nowrap;
     overflow: hidden !important;
     display:inline-block;
+    flex: none;
+}
+
+.heisir .main .TaskList .item .name-resize{
+    flex: none;
+    width: 8px;
+    height: 16px;
+    position: relative;
+    cursor: col-resize;
+    z-index: 4;
+}
+
+.heisir .main .TaskList .item .name-resize::before{
+    content: "";
+    position: absolute;
+    left: 3px;
+    top: 0;
+    width: 2px;
+    height: 16px;
+    border-radius: 1px;
+    background: #909399;
+}
+
+.heisir .main .TaskList .item .name-resize::after{
+    content: "";
+    position: absolute;
+    left: -6px;
+    right: -6px;
+    top: -8px;
+    bottom: -8px;
+}
+
+.heisir .main .TaskList .item:hover .name-resize::before,
+.heisir .main .TaskList .item .name-resize:hover::before,
+body.name-col-resizing .heisir .main .TaskList .item .name-resize::before{
+    background: #409EFF;
+}
+
+body.name-col-resizing{
+    cursor: col-resize !important;
+    user-select: none;
 }
 
 .heisir .main .TaskList .item .time{
     position: absolute;
-    left: 250px;
+    left: calc(250px + var(--name-shift, 0px));
     bottom: 5px;
 }
 .heisir .main .TaskList .item .status{
     position: absolute;
-    left: 500px;
+    left: calc(500px + var(--name-shift, 0px));
     bottom: 5px;
     
     white-space: nowrap;

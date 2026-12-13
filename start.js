@@ -1,5 +1,14 @@
 const { ipcRenderer, shell, webUtils } = require('electron');
 const taskState = require('./lib/task-state');
+const nameWidth = require('./lib/name-width');
+
+function storedNameWidth() {
+  try {
+    return localStorage.getItem(nameWidth.STORAGE_KEY);
+  } catch (error) {
+    return null;
+  }
+}
 
 // Electron 32 移除了 File.path，拖放文件要走 webUtils。
 function nativeFilePath(file) {
@@ -31,6 +40,8 @@ const _app = new Vue({
       splitCount: 100,
       splitMinutes: 60,
       allVideos: [],
+      taskNameWidth: nameWidth.readStoredNameWidth(storedNameWidth()),
+      nameWidthLimit: 4000,
       tabPane: '',
       tsMergeType: 'speed',
       tsMergeProgress: 0,
@@ -57,12 +68,14 @@ const _app = new Vue({
 
       ipcRenderer.on('get-all-videos-reply', function (event, data) {
         that.allVideos = data;
+        that.$nextTick(function () { that.updateNameWidthLimit(); });
       });
 
       ipcRenderer.on('get-config-dir-reply', function (event, data) {
         that.config_save_dir = data.config_save_dir;
         that.config_ffmpeg = data.config_ffmpeg;
         data.config_proxy && (that.config_proxy = data.config_proxy);
+        that.applyStoredNameWidth(data.task_name_width);
       });
       ipcRenderer.on('open-select-m3u8-reply', function (event, data) {
         that.m3u8_url = data;
@@ -320,6 +333,59 @@ const _app = new Vue({
       let p = nativeFilePath(e.dataTransfer.files[0]);
       this.m3u8_url = `file:///${p}`;
     },
+    applyStoredNameWidth: function (fromConfig) {
+      let local = null;
+      try {
+        local = localStorage.getItem(nameWidth.STORAGE_KEY);
+      } catch (error) {
+        local = null;
+      }
+      if (local != null && local !== '') return;
+      if (fromConfig == null || fromConfig === '') return;
+      this.taskNameWidth = nameWidth.readStoredNameWidth(fromConfig);
+      try {
+        localStorage.setItem(nameWidth.STORAGE_KEY, String(this.taskNameWidth));
+      } catch (error) {}
+    },
+    persistTaskNameWidth: function () {
+      try {
+        localStorage.setItem(nameWidth.STORAGE_KEY, String(this.taskNameWidth));
+      } catch (error) {
+        // 页面里的宽度仍然保持，下面的配置文件会在重启后兜底。
+      }
+      ipcRenderer.send('set-config', { key: 'task_name_width', value: this.taskNameWidth });
+    },
+    updateNameWidthLimit: function () {
+      const item = document.querySelector('.TaskList .item');
+      if (!item || item.clientWidth < 200) {
+        this.nameWidthLimit = 4000;
+        return;
+      }
+      const opt = item.querySelector('.opt');
+      const optWidth = opt ? (item.clientWidth - opt.offsetLeft) : 210;
+      this.nameWidthLimit = nameWidth.maxNameWidthForRow(item.clientWidth, optWidth);
+    },
+    startTaskNameResize: function (event) {
+      if (event.button !== 0) return;
+      const startX = event.clientX;
+      const startWidth = this.shownNameWidth;
+      const that = this;
+      this.updateNameWidthLimit();
+      document.body.classList.add('name-col-resizing');
+      const move = function (e) {
+        that.taskNameWidth = nameWidth.clampNameWidth(startWidth + (e.clientX - startX), that.nameWidthLimit);
+      };
+      const up = function () {
+        document.removeEventListener('mousemove', move);
+        document.removeEventListener('mouseup', up);
+        window.removeEventListener('blur', up);
+        document.body.classList.remove('name-col-resizing');
+        that.persistTaskNameWidth();
+      };
+      document.addEventListener('mousemove', move);
+      document.addEventListener('mouseup', up);
+      window.addEventListener('blur', up);
+    },
     dropTSFiles: function (e) {
       e.preventDefault();
 
@@ -347,8 +413,29 @@ const _app = new Vue({
       }
     }
   },
+  computed: {
+    shownNameWidth: function () {
+      return nameWidth.clampNameWidth(this.taskNameWidth, this.nameWidthLimit);
+    },
+    taskNameLayoutStyle: function () {
+      const width = this.shownNameWidth;
+      const shift = width - nameWidth.DEFAULT_NAME_WIDTH;
+      return {
+        overflow: 'auto',
+        '--name-width': width + 'px',
+        '--name-shift': shift + 'px'
+      };
+    }
+  },
   mounted: function () {
+    const that = this;
     this.installEvent();
+    this._onResizeName = function () { that.updateNameWidthLimit(); };
+    window.addEventListener('resize', this._onResizeName);
+    this.$nextTick(function () { that.updateNameWidthLimit(); });
+  },
+  beforeDestroy: function () {
+    window.removeEventListener('resize', this._onResizeName);
   }
 });
 

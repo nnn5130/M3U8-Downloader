@@ -1923,7 +1923,8 @@ ipcMain.on('get-config-dir', function (event, arg) {
   event.sender.send("get-config-dir-reply", {
     config_save_dir: globalConfigSaveVideoDir,
     config_ffmpeg: ffmpegPath,
-    config_proxy: nconf.get('config_proxy')
+    config_proxy: nconf.get('config_proxy'),
+    task_name_width: nconf.get('task_name_width')
   });
 })
 ipcMain.on('set-config', function (event, data) {

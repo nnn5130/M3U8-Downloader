@@ -69,12 +69,16 @@
                   <div class="speed el-icon-download">{{downSpeed}}</div>
                 </el-col>
               </el-row>
-              <ul class="list TaskList" style="overflow:auto">
+              <ul class="list TaskList" :style="taskNameLayoutStyle">
                 <li v-for="o in allVideos" :key="o.id" class="item">
                   <div class="m3u8"></div>
                   <div class="link"><input type="text" :value="o.url" readonly></div>
 
-                  <div class="name"><span>名称：</span><span class="value" :title="o.taskName">{{o.taskName}}</span></div>
+                  <div class="name">
+                    <span class="name-label">名称：</span>
+                    <span class="value" :title="o.taskName">{{o.taskName}}</span>
+                    <span class="name-resize" title="拖动调整名称宽度" @mousedown.stop.prevent="startTaskNameResize"></span>
+                  </div>
                   <div class="time"><span>时间：</span><span class="value">{{o.time}}</span></div>
                   <div class="status">
                     <span>状态：</span><span class="value">{{o.status}}</span>
