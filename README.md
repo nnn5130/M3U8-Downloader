@@ -1,8 +1,8 @@
-![M3U8-Downloader-Build](https://img.shields.io/github/workflow/status/heisir2014/M3U8-Downloader/M3U8-Downloader-Build?style=flat-square)
-[![Release](https://img.shields.io/github/v/release/heisir2014/m3u8-downloader?style=flat-square)](https://github.com/HeiSir2014/M3U8-Downloader/releases/latest)
-[![Download](https://img.shields.io/github/downloads/heisir2014/m3u8-downloader/total?style=flat-square)](https://github.com/HeiSir2014/M3U8-Downloader/releases/latest)
-# M3U8-Downloader [直接下载](#下载可执行包)
+# M3U8-Downloader
+
 M3U8-Downloader是基于Electron框架开发的一款可以下载、播放HLS视频流的APP，功能特点如下：
+
+原项目：https://github.com/HeiSir2014/M3U8-Downloader
 
 | 功能 | 支持 |
 | :-- | --: |
@@ -19,18 +19,18 @@ M3U8-Downloader是基于Electron框架开发的一款可以下载、播放HLS视
 
 <div align="center">
 	<br>
-	<img width="739" src="https://github.com/HeiSir2014/M3U8-Downloader/blob/master/resource/HLSDownloadShow-3-1.gif?raw=true" alt="M3U8-Downloader">
+	<img width="739" src="resource/HLSDownloadShow-3-1.gif" alt="M3U8-Downloader">
 	<br>
 </div>
 <div align="center">
 	<br>
-	<img width="739" src="https://github.com/HeiSir2014/M3U8-Downloader/blob/master/resource/HLSDownloadShow-3-2.gif?raw=true" alt="M3U8-Downloader">
+	<img width="739" src="resource/HLSDownloadShow-3-2.gif" alt="M3U8-Downloader">
 	<br>
 </div>
 
 <div align="center">
 	<br>
-	<img width="739" src="https://github.com/HeiSir2014/M3U8-Downloader/blob/master/resource/HLSDownloadShow-4.gif?raw=true" alt="M3U8-Downloader">
+	<img width="739" src="resource/HLSDownloadShow-4.gif" alt="M3U8-Downloader">
 	<br>
 </div>
 
@@ -40,34 +40,16 @@ M3U8-Downloader是基于Electron框架开发的一款可以下载、播放HLS视
 
 <div align="center">
 	<br>
-	<img width="1024" src="https://github.com/HeiSir2014/M3U8-Downloader/raw/master/resource/flowchart.png" alt="M3U8-Downloader">
+	<img width="1024" src="resource/flowchart.png" alt="M3U8-Downloader">
 	<br>
 </div>
 
 ---
 
-# 官网
-[M3U8-Downloader 官网](https://tools.heisir.cn/HLSDownload)
-
-QQ交流群：341972319
-
-[点我加QQ交流群](https://jq.qq.com/?_wv=1027&k=nhFrZBS0)
-
 # 获取M3U8视频地址
 
 在chrome浏览器打开视频网页，按下F12,页签点击到Network页面，在Filter框里输入"m3u8",然后按F5刷新页面，如果网页里的视频使用的是HLS源，就可以在这里捕获到视频流地址，然后选中右键 Copy -> Copy Link Address.
 提供m3u8源地址，下载并无损转码Mp4文件
-
-[自定义头添加-视频教程](https://player.bilibili.com/player.html?aid=498666070&bvid=BV1QK411n7VJ&cid=206827525&page=1)
-
-# 下载可执行包
-
-## [推荐] 蓝奏下载
-## [Windows 、Linux、MacOS 下载](https://tools.heisir.cn/HLSDownload/download.html)
-
-## Github 下载
-## [Releases下载](https://github.com/HeiSir2014/M3U8-Downloader/releases)
-
 
 # 运行源码
 ### NodeJS开发环境搭建
@@ -80,7 +62,7 @@ QQ交流群：341972319
 ```
 cd newdir
 
-git clone https://github.com/HeiSir2014/M3U8-Downloader.git .
+git clone https://github.com/nnn5130/M3U8-Downloader.git .
 ```
 ### Yarn 环境安装
 
@@ -110,7 +92,3 @@ yarn pack-mac
 ```
 
 ### Enjoy it
-
-### 赞赏
-
-[赞赏链接](https://tools.heisir.cn/HLSDownload/2019/07/08/02/)

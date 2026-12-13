@@ -42,16 +42,8 @@
               <span class="el-dropdown-link">关于</span>
               <el-dropdown-menu slot="dropdown">
                 <el-dropdown-item icon="el-icon-link">
-                  <a class="mylink" href="https://tools.heisir.cn/HLSDownload/"
-                    v-on:click.stop.prevent="clickAClick">官网</a>
-                </el-dropdown-item>
-                <el-dropdown-item icon="el-icon-link">
                   <a class="mylink" href="https://github.com/HeiSir2014/M3U8-Downloader"
                     v-on:click.stop.prevent="clickAClick">开放源码</a>
-                </el-dropdown-item>
-                <el-dropdown-item icon="el-icon-connection">
-                  <a class="mylink" href="https://jq.qq.com/?_wv=1027&k=nhFrZBS0"
-                    v-on:click.stop.prevent="clickAClick">点击加群</a>
                 </el-dropdown-item>
                 <el-dropdown-item icon="el-icon-connection">
                   <a class="mylink" href="#" v-on:click.stop.prevent="clickStartHookUrl">资源嗅探</a>
@@ -293,20 +285,6 @@ Referer: http://www.host.com" v-model="headers"></el-input>
                 </el-col>
               </el-row>
             </el-tab-pane>
-            <el-tab-pane label="交流咨询">
-              <el-row :gutter="8">
-                <el-col :span="22">
-                  <el-alert title="警示：【天网恢恢疏而不漏】遵纪守法是每位公民应尽的义务，严禁在此发布违规违法内容，否则后果自负！违规内容举报QQ：1586462" type="warning"
-                    :center="true" :closable="false" show-icon>
-                  </el-alert>
-                </el-col>
-                <el-col :span="2">
-                  <el-button class="mybutton" type="success" @click="clickRefreshComment">刷新</el-button>
-                  </el-alert>
-                </el-col>
-              </el-row>
-              <section id="comments" class="vcomment"></section>
-            </el-tab-pane>
             <el-tab-pane label="设置" name="setting">
               <el-row :gutter="8">
                 <el-col :span="2" :offset="1">
@@ -338,32 +316,6 @@ Referer: http://www.host.com" v-model="headers"></el-input>
                     @change="proxyChange"></el-input>
                 </el-col>
               </el-row>
-              <br>
-              <el-divider><i class="el-icon-coffee"></i></el-divider>
-              <el-row :gutter="8">
-                <el-col :span="4" :offset="7">
-                  <el-card class="paycode alipay" shadow="always">
-                    <img class="image" src="resource/alipay_code.png">
-                    <div style="padding: 14px;">
-                      <span>支付宝赞助</span>
-                    </div>
-                  </el-card>
-                </el-col>
-                <el-col :span="4" :offset="2">
-                  <el-card class="paycode wechat" shadow="always">
-                    <img class="image" src="resource/wechat_code.png">
-                    <div style="padding: 14px;">
-                      <span>微信赞助</span>
-                    </div>
-                  </el-card>
-                </el-col>
-              </el-row>
-              <el-row :gutter="8">
-                <el-col :span="12" :offset="6">
-                  <el-alert title="开发不易，如果您觉得此款软件对您有帮助，可以请小哥哥喝杯咖啡吗?" type="error" :center="true" :closable="false">
-                  </el-alert>
-                </el-col>
-              </el-row>
             </el-tab-pane>
           </el-tabs>
         </el-main>
@@ -373,32 +325,6 @@ Referer: http://www.host.com" v-model="headers"></el-input>
   <script src="resource/cdn/vue/vue.js"></script>
   <script src="resource/cdn/element.ui/index.js"></script>
   <script src="start.js"></script>
-
-  <script src="resource/cdn/Valine/Valine.min.js"></script>
-
-  <script>
-    var GUEST_INFO = ['nick', 'mail', 'link'];
-    var guest_info = 'nick'.split(',').filter(function (item) {
-      return GUEST_INFO.indexOf(item) > -1
-    });
-    console.log(guest_info)
-    var notify = 'false' == true;
-    var verify = 'false' == true;
-    new Valine({
-      el: '.vcomment',
-      notify: notify,
-      verify: verify,
-      appId: "dYhmAWg45dtYACWfTUVR2msp-gzGzoHsz",
-      appKey: "SbuBYWY21MPOSVUCTHdVlXnx",
-      placeholder: "可以在这里进行咨询交流",
-      pageSize: '100',
-      avatar: 'mm',
-      lang: 'zh-cn',
-      meta: guest_info,
-      recordIP: true,
-      path: '/m3u8-downloader'
-    });
-  </script>
 </body>
 
 </html>
