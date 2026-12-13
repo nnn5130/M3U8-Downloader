@@ -5,6 +5,7 @@ const path = require('path');
 const winston = require('winston');
 const taskState = require('../lib/task-state');
 const updateCheck = require('../lib/update-check');
+const openFolder = require('../lib/open-folder');
 
 let failed = 0;
 
@@ -707,6 +708,129 @@ async function main() {
       const sliced = await initSegment.fetchResourceBytes(uri, { fs: fs, byterange: { length: 4, offset: 4 } });
       assert.strictEqual(sliced.toString(), '4567');
       fs.rmSync(fileDir, { recursive: true, force: true });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('opening a folder still works after the task directory is removed', async () => {
+    const save = fs.mkdtempSync(path.join(os.tmpdir(), 'm3u8-open-'));
+    const running = path.join(save, 'running');
+    const kept = path.join(save, 'kept');
+    const partDir = path.join(save, '名称_第01段');
+    const partFile = path.join(save, '名称_第01段.mp4');
+    const wholeFile = path.join(save, 'whole.mp4');
+    const logs = path.join(save, 'logs');
+    fs.mkdirSync(running);
+    fs.mkdirSync(kept);
+    fs.mkdirSync(logs);
+    fs.writeFileSync(path.join(running, '000001.ts'), 'seg');
+    fs.writeFileSync(path.join(running, 'partial.mp4'), 'partial');
+    fs.writeFileSync(path.join(kept, '000001.ts'), 'seg');
+    fs.writeFileSync(wholeFile, 'mp4');
+    fs.writeFileSync(partFile, 'part');
+    const calls = [];
+    const shell = {
+      openPath: async (target) => {
+        calls.push(['open', target]);
+        return '';
+      },
+      showItemInFolder: (target) => {
+        calls.push(['show', target]);
+      }
+    };
+    const logger = { error() {} };
+    try {
+      calls.length = 0;
+      assert.strictEqual(await openFolder.openFolder({
+        dir: running,
+        videopath: path.join(running, 'partial.mp4'),
+        state: 'downloading'
+      }, { fs, shell, logger }), true);
+      assert.deepStrictEqual(calls, [['open', path.normalize(running)]]);
+
+      calls.length = 0;
+      assert.strictEqual(await openFolder.openFolder(logs, { fs, shell, logger }), true);
+      assert.deepStrictEqual(calls, [['open', path.normalize(logs)]]);
+
+      calls.length = 0;
+      const videos = [
+        { id: 11, dir: path.join(save, 'removed'), videopath: wholeFile, state: 'completed' },
+        { id: 12, dir: kept, videopath: wholeFile, state: 'completed' },
+        { id: 13, dir: partDir, videopath: partFile, state: 'completed', taskName: '名称_第01段' }
+      ];
+      assert.strictEqual(await openFolder.openFolder('11', { fs, shell, logger, videos }), true);
+      assert.deepStrictEqual(calls, [['open', path.normalize(save)]]);
+
+      calls.length = 0;
+      assert.strictEqual(await openFolder.openFolder(12, { fs, shell, logger, videos }), true);
+      assert.deepStrictEqual(calls, [['open', path.normalize(save)]]);
+
+      calls.length = 0;
+      assert.strictEqual(await openFolder.openFolder('13', { fs, shell, logger, videos }), true);
+      assert.deepStrictEqual(calls, [['open', path.normalize(save)]]);
+
+      calls.length = 0;
+      const liveDir = path.join(save, 'live');
+      fs.mkdirSync(liveDir);
+      const liveFile = path.join(liveDir, 'live.mp4');
+      fs.writeFileSync(liveFile, 'live');
+      assert.strictEqual(await openFolder.openFolder({
+        dir: liveDir,
+        videopath: liveFile,
+        state: 'completed'
+      }, { fs, shell, logger }), true);
+      assert.deepStrictEqual(calls, [['open', path.normalize(liveDir)]]);
+
+      calls.length = 0;
+      assert.strictEqual(await openFolder.openFolder(logs, { fs, shell, logger, videos }), true);
+      assert.deepStrictEqual(calls, [['open', path.normalize(logs)]]);
+
+      calls.length = 0;
+      assert.strictEqual(await openFolder.openFolder({
+        dir: path.join(save, 'missing-task'),
+        videopath: path.join(save, 'missing.mp4'),
+        state: 'completed'
+      }, { fs, shell, logger }), true);
+      assert.deepStrictEqual(calls, [['open', path.normalize(save)]]);
+
+      calls.length = 0;
+      assert.strictEqual(await openFolder.openFolder({
+        dir: path.join(save, 'no-parent', 'task'),
+        videopath: path.join(save, 'no-parent', 'task.mp4'),
+        state: 'completed'
+      }, { fs, shell, logger }), false);
+      assert.deepStrictEqual(calls, []);
+    } finally {
+      fs.rmSync(save, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('openPath errors fall back without throwing when the folder cannot be listed', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'm3u8-open-fallback-'));
+    fs.writeFileSync(path.join(dir, '000002.ts'), 'b');
+    fs.writeFileSync(path.join(dir, '000001.ts'), 'a');
+    const calls = [];
+    const shell = {
+      openPath: async () => 'busy',
+      showItemInFolder: (target) => calls.push(target)
+    };
+    try {
+      assert.strictEqual(await openFolder.openFolder(dir, { fs, shell, logger: { error() {} } }), true);
+      assert.strictEqual(calls.length, 1);
+      assert.strictEqual(path.dirname(calls[0]), path.normalize(dir));
+      const denied = {
+        existsSync: () => true,
+        statSync: () => ({ isDirectory: () => true, isFile: () => false }),
+        readdirSync: () => { throw new Error('denied'); }
+      };
+      calls.length = 0;
+      assert.strictEqual(await openFolder.openFolder(dir, {
+        fs: denied,
+        shell,
+        logger: { error() {} }
+      }), true);
+      assert.deepStrictEqual(calls, [path.normalize(dir)]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

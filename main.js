@@ -33,6 +33,7 @@ const GA4 = require('./GA4');
 const taskState = require('./lib/task-state');
 const initSegment = require('./lib/init-segment');
 const updateCheck = require('./lib/update-check');
+const openFolder = require('./lib/open-folder');
 
 contextMenu({ showCopyImage: false, showCopyImageAddress: false, showInspectElement: false, showServices: false });
 
@@ -1863,22 +1864,14 @@ ipcMain.on('delvideo', function (event, id) {
   });
 });
 
-function showDirInExploer(dir) {
-  shell.openExternal(dir).catch((reason) => {
-    logger.error(`openExternal Error:${dir} ${reason}`);
-
-    let files = fs.readdirSync(dir);
-    if (files && files.length > 0) {
-      shell.showItemInFolder(path.join(dir, files[0]));
-    }
-    else {
-      shell.showItemInFolder(dir);
-    }
+function showDirInExploer(arg) {
+  openFolder.openFolder(arg, { fs, shell, logger, videos: configVideos }).catch((error) => {
+    logger.error(error);
   });
 }
 
 ipcMain.on('opendir', function (event, arg) {
-  showDirInExploer(arg)
+  showDirInExploer(arg);
 });
 
 ipcMain.on('playvideo', function (event, arg) {
