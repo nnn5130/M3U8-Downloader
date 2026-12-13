@@ -407,7 +407,7 @@ async function checkUpdate() {
     if (!remote || !updateCheck.isNewerVersion(remote.version, package_self.version)) return;
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (dialog.showMessageBoxSync(mainWindow, { type: 'question', buttons: ["Yes", "No"], message: `检测到新版本(${remote.version})，是否要打开升级页面，下载最新版` }) == 0) {
-      shell.openExternal("https://tools.heisir.cn/HLSDownload/download.html");
+      shell.openExternal(updateCheck.REPO_PAGE_URL);
     }
   } catch (error) {
     // 更新地址不可达或返回的不是 package.json 时保持安静，避免每 10 分钟刷一条 error。

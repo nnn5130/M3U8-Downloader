@@ -345,30 +345,6 @@ const _app = new Vue({
         this.ts_dir = filePath;
         ipcRenderer.send('open-select-ts-dir', filePath);
       }
-    },
-    clickRefreshComment: function (e) {
-      var GUEST_INFO = ['nick', 'mail', 'link'];
-      var guest_info = 'nick'.split(',').filter(function (item) {
-        return GUEST_INFO.indexOf(item) > -1
-      });
-      console.log(guest_info)
-      var notify = 'false' == true;
-      var verify = 'false' == true;
-      new Valine({
-        el: '.vcomment',
-        notify: notify,
-        verify: verify,
-        visitor: true,
-        appId: "dYhmAWg45dtYACWfTUVR2msp-gzGzoHsz",
-        appKey: "SbuBYWY21MPOSVUCTHdVlXnx",
-        placeholder: "可以在这里进行咨询交流",
-        pageSize: '100',
-        avatar: 'mm',
-        lang: 'zh-cn',
-        meta: guest_info,
-        recordIP: true,
-        path: '/m3u8-downloader',
-      });
     }
   },
   mounted: function () {
