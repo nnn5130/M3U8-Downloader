@@ -247,7 +247,7 @@ function stageDir(install) {
 }
 
 test('release source stays on this repository', () => {
-  assert.strictEqual(require('../package.json').version, '2.0.8');
+  assert.strictEqual(require('../package.json').version, '2.0.9');
   assert.strictEqual(selfUpdate.LATEST_RELEASE_URL, 'https://api.github.com/repos/nnn5130/M3U8-Downloader/releases/latest');
   assert.ok(selfUpdate.LATEST_RELEASE_URL.indexOf('heisir') < 0);
   assert.deepStrictEqual(updateCheck.DEFAULT_UPDATE_URLS, [
