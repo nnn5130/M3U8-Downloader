@@ -1,4 +1,5 @@
 const assert = require('assert');
+const { EventEmitter } = require('events');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -831,6 +832,231 @@ async function main() {
         logger: { error() {} }
       }), true);
       assert.deepStrictEqual(calls, [path.normalize(dir)]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function explorerFields(text) {
+    const fields = [];
+    let current = '';
+    let quoted = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === '"') {
+        if (quoted && text[i + 1] === '"') {
+          current += '"';
+          i += 1;
+          continue;
+        }
+        quoted = !quoted;
+        continue;
+      }
+      if (!quoted && (ch === ',' || ch === '=')) {
+        fields.push(current.trim());
+        current = '';
+        continue;
+      }
+      current += ch;
+    }
+    fields.push(current.trim());
+    return fields;
+  }
+
+  function assertExplorerOpensDirectory(command, expectedPath) {
+    assert.strictEqual(path.win32.basename(command.file).toLowerCase(), 'explorer.exe');
+    if (command.target != null) assert.strictEqual(command.target, expectedPath);
+    assert.strictEqual(command.args.length, 1);
+    assert.strictEqual(command.options.windowsVerbatimArguments, true);
+    assert.strictEqual(command.options.windowsHide, false);
+    assert.notStrictEqual(command.options.shell, true);
+    const fields = explorerFields(command.args[0]);
+    assert.deepStrictEqual(fields.map(field => field.replace(/[\\/]+$/, '')), [expectedPath.replace(/[\\/]+$/, '')]);
+    assert.ok(/[\\/]$/.test(fields[0]), command.args[0]);
+    const tail = command.args.join(' ');
+    assert.ok(!/(^|[\s,])\/(e|select|root|separate)\b/i.test(tail), tail);
+    assert.ok(!/\bexplore\b/i.test(tail), tail);
+  }
+
+  function fakeExplorerSpawn(mode) {
+    const calls = [];
+    function spawn(file, args, options) {
+      const child = new EventEmitter();
+      child.unref = () => {
+        child.unrefed = true;
+      };
+      calls.push({ file, args, options, child });
+      process.nextTick(() => {
+        if (mode === 'error') child.emit('error', Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }));
+        else child.emit('spawn');
+      });
+      return child;
+    }
+    return { spawn, calls };
+  }
+
+  test('windows explorer command opens the folder without the explore verb', () => {
+    const samples = [
+      ['I:\\Download\\M3U8Download', 'I:\\Download\\M3U8Download', '"I:\\Download\\M3U8Download\\"'],
+      ['I:/Download/My Folder/', 'I:\\Download\\My Folder', '"I:\\Download\\My Folder\\"'],
+      ['I:\\Download\\名称,第01段', 'I:\\Download\\名称,第01段', '"I:\\Download\\名称,第01段\\"'],
+      ['I:\\Download\\a=b', 'I:\\Download\\a=b', '"I:\\Download\\a=b\\"'],
+      ['I:\\', 'I:\\', '"I:\\"'],
+      ['\\\\server\\share\\M3U8Download\\', '\\\\server\\share\\M3U8Download', '"\\\\server\\share\\M3U8Download\\"']
+    ];
+    samples.forEach(([input, expected, argument]) => {
+      const command = openFolder.windowsExplorerCommand(input);
+      assertExplorerOpensDirectory(command, expected);
+      assert.strictEqual(command.args[0], argument);
+    });
+    assert.strictEqual(
+      openFolder.windowsFileUrl('I:\\Download\\My Folder'),
+      'file:///I:/Download/My%20Folder'
+    );
+    assert.strictEqual(
+      openFolder.windowsFileUrl('I:\\Download\\名称,第01段'),
+      'file:///I:/Download/' + encodeURIComponent('名称,第01段')
+    );
+    assert.strictEqual(openFolder.windowsFileUrl('\\\\server\\share\\dir'), 'file://server/share/dir');
+  });
+
+  await testAsync('Windows open uses explorer.exe for the same selected folder', async () => {
+    const save = fs.mkdtempSync(path.join(os.tmpdir(), 'm3u8-open-win-'));
+    const running = path.join(save, 'running');
+    const removed = path.join(save, 'removed');
+    const wholeFile = path.join(save, 'whole.mp4');
+    fs.mkdirSync(running);
+    fs.writeFileSync(wholeFile, 'mp4');
+    const launched = fakeExplorerSpawn('ok');
+    const shell = {
+      openPath: async () => {
+        throw new Error('openPath uses the explore verb');
+      },
+      showItemInFolder: () => {
+        throw new Error('showItemInFolder selects the parent');
+      },
+      openExternal: async () => {
+        throw new Error('openExternal is only the fallback');
+      }
+    };
+    const logger = { error() {} };
+    const deps = { fs, shell, logger, platform: 'win32', spawn: launched.spawn };
+    try {
+      assert.strictEqual(await openFolder.openFolder({
+        dir: running,
+        videopath: path.join(running, 'partial.mp4'),
+        state: 'downloading'
+      }, deps), true);
+      assert.strictEqual(launched.calls.length, 1);
+      assertExplorerOpensDirectory(launched.calls[0], path.normalize(running));
+      assert.strictEqual(launched.calls[0].child.unrefed, true);
+
+      launched.calls.length = 0;
+      assert.strictEqual(await openFolder.openFolder({
+        dir: removed,
+        videopath: wholeFile,
+        state: 'completed'
+      }, deps), true);
+      assert.strictEqual(launched.calls.length, 1);
+      assertExplorerOpensDirectory(launched.calls[0], path.normalize(save));
+
+      launched.calls.length = 0;
+      const winDir = 'I:\\Download\\M3U8Download';
+      const winFs = {
+        existsSync: (target) => target === winDir,
+        statSync: () => ({ isDirectory: () => true, isFile: () => false })
+      };
+      assert.strictEqual(await openFolder.openFolder(winDir, {
+        fs: winFs,
+        shell,
+        logger,
+        platform: 'win32',
+        spawn: launched.spawn
+      }), true);
+      assert.strictEqual(launched.calls[0].args[0], '"I:\\Download\\M3U8Download\\"');
+      assertExplorerOpensDirectory(launched.calls[0], winDir);
+    } finally {
+      fs.rmSync(save, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('Windows explorer failure does not fall back to select or explore', async () => {
+    const winDir = 'I:\\Download\\My Folder';
+    const fsLike = {
+      existsSync: (target) => target === winDir,
+      statSync: () => ({ isDirectory: () => true, isFile: () => false }),
+      readdirSync: () => {
+        throw new Error('readdir should not run');
+      }
+    };
+    const launched = fakeExplorerSpawn('error');
+    const external = [];
+    const shell = {
+      openPath: async () => {
+        throw new Error('openPath uses the explore verb');
+      },
+      showItemInFolder: () => {
+        throw new Error('showItemInFolder selects the parent');
+      },
+      openExternal: async (url) => {
+        external.push(url);
+      }
+    };
+    try {
+      assert.strictEqual(await openFolder.openFolder(winDir, {
+        fs: fsLike,
+        shell,
+        logger: { error() {} },
+        platform: 'win32',
+        spawn: launched.spawn
+      }), true);
+      assert.deepStrictEqual(external, ['file:///I:/Download/My%20Folder']);
+      external.length = 0;
+      assert.strictEqual(await openFolder.openFolder(winDir, {
+        fs: fsLike,
+        shell: {
+          openPath: shell.openPath,
+          showItemInFolder: shell.showItemInFolder,
+          openExternal: async () => {
+            throw new Error('no handler');
+          }
+        },
+        logger: { error() {} },
+        platform: 'win32',
+        spawn: () => {
+          throw new Error('spawn blocked');
+        }
+      }), false);
+    } finally {
+      external.length = 0;
+    }
+  });
+
+  await testAsync('macOS and Linux still open folders with shell.openPath', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'm3u8-open-posix-'));
+    const calls = [];
+    const shell = {
+      openPath: async (target) => {
+        calls.push(['open', target]);
+        return '';
+      },
+      showItemInFolder: (target) => {
+        calls.push(['show', target]);
+      }
+    };
+    const spawn = () => {
+      throw new Error('spawn should not be used');
+    };
+    try {
+      assert.strictEqual(await openFolder.openFolder(dir, {
+        fs, shell, logger: { error() {} }, platform: 'darwin', spawn
+      }), true);
+      assert.deepStrictEqual(calls, [['open', path.normalize(dir)]]);
+      calls.length = 0;
+      assert.strictEqual(await openFolder.openFolder(dir, {
+        fs, shell, logger: { error() {} }, platform: 'linux', spawn
+      }), true);
+      assert.deepStrictEqual(calls, [['open', path.normalize(dir)]]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
